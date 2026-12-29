@@ -34,12 +34,14 @@
 //! ~1 ulp per step — the same tolerance the parity tests allow.
 //!
 //! Step 8 adds the ISA dispatch ([`groups_available`] / [`shade_group`]):
-//! this AVX2 loop on x86_64, the NEON loop ([`crate::simd_neon`]) on
-//! aarch64, and the scalar fallback elsewhere.
+//! this AVX2 loop on x86_64 and the scalar fallback elsewhere. On aarch64
+//! the render path runs whole rows through [`crate::simd_neon`] instead.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+#[cfg(not(target_arch = "aarch64"))]
 use crate::palette::Palette;
+#[cfg(not(target_arch = "aarch64"))]
 use crate::shade::Outcome;
 // The x86 group loop and its tail helpers; the aarch64 twins live in
 // `simd_neon` and use their own copies of these.
@@ -61,13 +63,16 @@ pub(crate) static LANE_ITERS: AtomicU64 = AtomicU64::new(0);
 /// renders they measure.
 #[cfg(test)]
 static LANE_ITERS_ON: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) static TRIPS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether counting is on — read by the NEON loop's counter (same flag).
+/// Add one row of the NEON loop to the counters, when counting is on.
 #[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn lane_iters_on() -> bool {
-    LANE_ITERS_ON.load(Ordering::Relaxed)
+pub(crate) fn count_lane_iters(lane_iters: u64, trips: u64) {
+    if LANE_ITERS_ON.load(Ordering::Relaxed) {
+        LANE_ITERS.fetch_add(lane_iters, Ordering::Relaxed);
+        GROUP_ITERS.fetch_add(trips, Ordering::Relaxed);
+    }
 }
 
 /// Enable/disable lane-iteration counting (tests / benchmarks).
@@ -1002,9 +1007,11 @@ pub(crate) unsafe fn shade_group_avx2(
     (outcomes, survivors, lane_iters)
 }
 
-/// Dispatch to this CPU's compacting group loop: the AVX2 loop on x86_64,
-/// the NEON loop on aarch64. Same contract as both; the caller gates on
-/// [`groups_available`], so neither arm is ever reached without its ISA.
+/// Dispatch to this CPU's compacting group loop: the AVX2 loop on x86_64, a
+/// scalar stand-in elsewhere. The caller gates on [`groups_available`], so
+/// the AVX2 arm is never reached without its ISA. Not used on aarch64, whose
+/// loop takes a row at a time ([`crate::simd_neon::shade_row`]).
+#[cfg(not(target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) unsafe fn shade_group(
@@ -1019,11 +1026,7 @@ pub(crate) unsafe fn shade_group(
     {
         shade_group_avx2(ctx, col0, row_off_px, pre, palette, out)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::shade::shade_group_scalar(ctx, col0, row_off_px, pre, palette, out)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         crate::shade::shade_group_scalar(ctx, col0, row_off_px, pre, palette, out)
     }
