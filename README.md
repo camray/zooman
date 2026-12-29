@@ -22,8 +22,9 @@ graphics.
 - **Living colours** — the gradient shifts as you change depth. Press `C`
   for a random palette, or `A` to set the colours cycling slowly along
   the ramp.
-- **High-resolution screenshots** — `S` renders the current view at
-  3200×2000 and saves it as a lossless PNG.
+- **High-resolution screenshots** — `S` prompts for a resolution from
+  1080p to 4K (Enter keeps the 3200×2000 default) and saves it as a
+  lossless PNG in your home directory.
 - **Resumable sessions** — quitting saves the current location, and
   `--last` restarts right where you left off.
 
@@ -64,7 +65,7 @@ The binary lands at `target/release/zooman`.
 | `R` | Reset to the starting view — also the widest zoom there is |
 | `C` | Swap to a random color palette |
 | `A` | Toggle the color cycle — it flows slowly along the ramp |
-| `S` | Save a 3200×2000 screenshot of the current view to `/tmp` as a lossless PNG |
+| `S` | Prompt for a screenshot resolution (1080p–4K, Enter = 3200×2000), then save the current view to your home directory as a lossless PNG |
 | `Esc` / `Q` | Quit |
 
 The window title shows the current zoom multiplier and depth in decades.
@@ -72,7 +73,7 @@ The window title shows the current zoom multiplier and depth in decades.
 ## Resuming a view
 
 Quitting (`Q`, `Esc` or closing the window) writes the current location
-to `/tmp/zooman-last-view.txt`. Start the next session back at that spot
+to `zooman-last-view.txt` in your home directory. Start the next session back at that spot
 with:
 
 ```sh
@@ -84,11 +85,14 @@ restores to the pixel at any depth.
 
 ## Screenshots
 
-Pressing `S` renders the view on screen at 3200×2000 on a thread of its
-own — so the display never stalls — and writes it to
-`/tmp/zooman-<UTC timestamp>.png` as a full 8-bit RGB, losslessly
-compressed PNG. The image covers at least the window's extent, and the
-path is printed to the terminal.
+Pressing `S` shows a resolution prompt in the window title — `1: 1920×1080
+(1080p)`, `2: 2560×1440 (1440p)`, `3: 3200×2000 (current)`, `4: 3840×2160
+(4K UHD)` — pick one with the digit keys (or Enter for the current size,
+Esc/`S` to cancel). The chosen size renders on a thread of its own — so
+the display never stalls — and writes to `zooman-<UTC timestamp>.png` in
+your home directory as a full 8-bit RGB, losslessly compressed PNG. The
+image covers at least the window's extent, and the path is printed to the
+terminal.
 
 ## How it works
 

@@ -8,7 +8,9 @@
 //!   * R ............... reset the view
 //!   * C ............... swap to a random color palette
 //!   * A ............... toggle the slow color cycle
-//!   * S ............... save a 3200x2000 screenshot to /tmp
+//!   * S ............... prompt for a screenshot resolution (1080p to 4K,
+//!                      Enter for the 3200x2000 default) and save it to the
+//!                      user's home directory
 //!   * Esc / Q ......... quit
 //!
 //! Rendering is done on the CPU with unbounded-precision fixed-point
@@ -72,12 +74,89 @@ const ZOOM_STEP: f64 = 1.3;
 /// Pan distance per arrow-key press, in screen pixels.
 const PAN_PX: f64 = 60.0;
 
-/// The `S` screenshot: the displayed view is rendered at this size and
-/// written under `SCREENSHOT_DIR` as `zooman-<UTC stamp>.png` — a lossless
-/// PNG (full 8-bit RGB, no palette quantisation) on a thread of its own.
-const SCREENSHOT_WIDTH: u32 = 3200;
-const SCREENSHOT_HEIGHT: u32 = 2000;
-const SCREENSHOT_DIR: &str = "/tmp";
+/// One size `S` can render a screenshot at: the pixel dimensions and the
+/// short label shown in the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenshotResolution {
+    width: u32,
+    height: u32,
+    label: &'static str,
+}
+
+/// The screenshot sizes offered by the `S` prompt, from 1080p to 4K. The
+/// entry at [`DEFAULT_SCREENSHOT_INDEX`] (the historical 3200×2000) is what
+/// Enter picks.
+const SCREENSHOT_RESOLUTIONS: &[ScreenshotResolution] = &[
+    ScreenshotResolution { width: 1920, height: 1080, label: "1080p" },
+    ScreenshotResolution { width: 2560, height: 1440, label: "1440p" },
+    ScreenshotResolution { width: 3200, height: 2000, label: "current" },
+    ScreenshotResolution { width: 3840, height: 2160, label: "4K UHD" },
+];
+const DEFAULT_SCREENSHOT_INDEX: usize = 2;
+
+/// The prompt's menu text: `1: 1920x1080 (1080p)  2: 2560x1440 (1440p) …`.
+fn screenshot_menu_text() -> String {
+    SCREENSHOT_RESOLUTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}: {}x{} ({})", i + 1, r.width, r.height, r.label))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The resolution index a prompt key picks: `"1"` is the first entry, and
+/// anything outside the offered range (or not a number) picks none.
+fn screenshot_index_for_digit(text: &str) -> Option<usize> {
+    let n: usize = text.parse().ok()?;
+    if (1..=SCREENSHOT_RESOLUTIONS.len()).contains(&n) {
+        Some(n - 1)
+    } else {
+        None
+    }
+}
+
+/// The resolution index a numpad key picks, for prompts made with NumLock
+/// off (when the digit keys report no character).
+fn screenshot_index_for_physical(key: &PhysicalKey) -> Option<usize> {
+    match key {
+        PhysicalKey::Code(KeyCode::Numpad1) => Some(0),
+        PhysicalKey::Code(KeyCode::Numpad2) => Some(1),
+        PhysicalKey::Code(KeyCode::Numpad3) => Some(2),
+        PhysicalKey::Code(KeyCode::Numpad4) => Some(3),
+        _ => None,
+    }
+}
+
+/// The user's home directory: `$HOME` on Unix/macOS, `%USERPROFILE%` on
+/// Windows (falling back to `%HOMEDRIVE%%HOMEPATH%`). `None` when no
+/// variable names one — see [`user_dir`] for the fallback.
+#[cfg(windows)]
+fn home_dir() -> Option<PathBuf> {
+    let non_empty = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(profile) = non_empty("USERPROFILE") {
+        return Some(PathBuf::from(profile));
+    }
+    match (non_empty("HOMEDRIVE"), non_empty("HOMEPATH")) {
+        (Some(drive), Some(path)) => Some(PathBuf::from(drive).join(path)),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Where user files live: the home directory, or the system temp directory
+/// when the home directory can't be determined (so screenshots and the
+/// `--last` hand-off still work rather than failing outright).
+fn user_dir() -> PathBuf {
+    home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// Where the last view is handed off on quit, and what `--last` reads back.
+fn last_view_file() -> PathBuf {
+    user_dir().join("zooman-last-view.txt")
+}
 
 /// How fast the displayed view eases toward the target (exponential, per
 /// second); a single zoom settles in roughly a third of a second.
@@ -120,8 +199,6 @@ const BLIT_MAX_DEPTH: f64 = 10.0;
 /// consecutive failed attempts once a frame is due.
 const DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const DUMP_MAX_ATTEMPTS: u32 = 10;
-/// Where the last view is handed off on quit, and what `--last` reads back.
-const LAST_VIEW_FILE: &str = "/tmp/zooman-last-view.txt";
 
 /// The hand-off text for a view. Two lines: a human-readable one (the f64
 /// readout — exact to ~1e-16 absolute, a sub-pixel position only down to
@@ -350,6 +427,9 @@ struct App {
     /// A screenshot is rendering: further `S` presses (key repeat included)
     /// are ignored until it is written.
     screenshot_busy: Arc<AtomicBool>,
+    /// The `S` resolution prompt is open (window title shows the menu):
+    /// only a digit/Enter (pick) or Esc/`S` (cancel) is honoured.
+    screenshot_prompt: bool,
 }
 
 impl App {
@@ -467,6 +547,15 @@ impl App {
 
     fn update_title(&self) {
         if let Some(window) = self.window {
+            // While the screenshot prompt is open the title *is* the prompt:
+            // a zoom or pan must not overwrite the menu with the zoom readout.
+            if self.screenshot_prompt {
+                window.set_title(&format!(
+                    "zooman — screenshot: {} · Enter = current, Esc/S = cancel",
+                    screenshot_menu_text()
+                ));
+                return;
+            }
             let zoom = BASE_SCALE / self.target.scale;
             // The centre is the f64 readout of the fixed-point value: shortest
             // round-tripping form, exact to ~2e-16 absolute — a sub-pixel
@@ -491,7 +580,10 @@ impl App {
     fn save_last_view(&self) {
         let text = handoff_text(&self.target);
         println!("{}", text.lines().next().unwrap_or(""));
-        let _ = std::fs::write(LAST_VIEW_FILE, text);
+        let path = last_view_file();
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("could not save last view to {}: {e}", path.display());
+        }
     }
 
     /// Start (or extend) the glide toward `target`.
@@ -520,16 +612,80 @@ impl App {
         self.zoom_target_at(factor, self.size.width as f64 * 0.5, self.size.height as f64 * 0.5);
     }
 
-    /// `S`: render the displayed view at [`SCREENSHOT_WIDTH`]×[`SCREENSHOT_HEIGHT`]
-    /// and write it to [`SCREENSHOT_DIR`]. The work runs on a thread of its
-    /// own, so the display pipeline is never blocked or handed a job that
-    /// would be dropped as stale; one screenshot renders at a time.
-    fn take_screenshot(&self) {
+    /// `S`: open the resolution prompt (the window title shows the menu,
+    /// from 1080p to 4K). A pick renders immediately; Esc/`S` cancels.
+    /// While a screenshot is already rendering, `S` does nothing.
+    fn prompt_screenshot(&mut self) {
+        if self.screenshot_busy.load(Ordering::Acquire) || self.screenshot_prompt {
+            return;
+        }
+        self.screenshot_prompt = true;
+        println!(
+            "Screenshot resolution: {} (Enter = current, Esc/S = cancel)",
+            screenshot_menu_text()
+        );
+        self.update_title();
+    }
+
+    /// Close the resolution prompt without rendering, restoring the title.
+    fn cancel_screenshot_prompt(&mut self) {
+        if self.screenshot_prompt {
+            self.screenshot_prompt = false;
+            self.update_title();
+        }
+    }
+
+    /// Pick a resolution from the prompt and render at it.
+    fn confirm_screenshot(&mut self, index: usize) {
+        if !self.screenshot_prompt {
+            return;
+        }
+        let Some(resolution) = SCREENSHOT_RESOLUTIONS.get(index) else {
+            return;
+        };
+        self.screenshot_prompt = false;
+        self.update_title();
+        self.take_screenshot_at(*resolution);
+    }
+
+    /// Handle one key while the resolution prompt is open. Returns with the
+    /// prompt either still open (unrelated key) or closed by a pick/cancel.
+    fn handle_screenshot_prompt(&mut self, logical: &Key, physical: &PhysicalKey) {
+        match logical {
+            Key::Named(NamedKey::Escape) => self.cancel_screenshot_prompt(),
+            Key::Named(NamedKey::Enter) => self.confirm_screenshot(DEFAULT_SCREENSHOT_INDEX),
+            Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                self.cancel_screenshot_prompt()
+            }
+            Key::Character(c) => {
+                if let Some(index) = screenshot_index_for_digit(c) {
+                    self.confirm_screenshot(index);
+                }
+            }
+            _ => {
+                if let Some(index) = screenshot_index_for_physical(physical) {
+                    self.confirm_screenshot(index);
+                }
+            }
+        }
+    }
+
+    /// Render the displayed view at `resolution` and write it to the home
+    /// directory. The work runs on a thread of its own, so the display
+    /// pipeline is never blocked or handed a job that would be dropped as
+    /// stale; one screenshot renders at a time.
+    fn take_screenshot_at(&self, resolution: ScreenshotResolution) {
         if self.screenshot_busy.swap(true, Ordering::Acquire) {
             return;
         }
         let view = self.view.clone();
-        let step = screenshot_step(view.scale, self.size.width, self.size.height);
+        let step = screenshot_step(
+            view.scale,
+            self.size.width,
+            self.size.height,
+            resolution.width,
+            resolution.height,
+        );
         let busy = Arc::clone(&self.screenshot_busy);
         let spawned = std::thread::Builder::new()
             .name("screenshot".to_string())
@@ -538,7 +694,7 @@ impl App {
                 // render must not leave screenshots switched off.
                 let _release = ScreenshotBusy(busy);
                 let t0 = Instant::now();
-                match screenshot_file(&view, step) {
+                match screenshot_file(&view, step, resolution) {
                     Ok(report) => println!(
                         "screenshot: {} ({}, {:.2} s)",
                         report.path.display(),
@@ -994,6 +1150,12 @@ impl ApplicationHandler<FrameReady> for App {
                 if event.state != ElementState::Pressed {
                     return;
                 }
+                // While the screenshot prompt is open, only its keys count:
+                // Esc cancels instead of quitting, digits pick a size.
+                if self.screenshot_prompt {
+                    self.handle_screenshot_prompt(&event.logical_key, &event.physical_key);
+                    return;
+                }
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         self.save_last_view();
@@ -1050,7 +1212,7 @@ impl ApplicationHandler<FrameReady> for App {
                         self.save_last_view();
                         event_loop.exit();
                     }
-                    Key::Character(c) if c.eq_ignore_ascii_case("s") => self.take_screenshot(),
+                    Key::Character(c) if c.eq_ignore_ascii_case("s") => self.prompt_screenshot(),
                     _ => {}
                 }
             }
@@ -1227,9 +1389,9 @@ fn key_zoom_factor(key: &str) -> Option<f64> {
 /// window's extent in both directions, centred on the view: a window with a
 /// wider aspect than the image's maps its width onto the image's width, a
 /// taller one its height (so nothing on screen is cut off).
-fn screenshot_step(scale: f64, win_w: u32, win_h: u32) -> f64 {
-    let by_width = scale * win_w as f64 / SCREENSHOT_WIDTH as f64;
-    let by_height = scale * win_h as f64 / SCREENSHOT_HEIGHT as f64;
+fn screenshot_step(scale: f64, win_w: u32, win_h: u32, img_w: u32, img_h: u32) -> f64 {
+    let by_width = scale * win_w as f64 / img_w as f64;
+    let by_height = scale * win_h as f64 / img_h as f64;
     by_width.max(by_height)
 }
 
@@ -1246,29 +1408,36 @@ impl Drop for ScreenshotBusy {
 /// A screenshot and where it went.
 struct Screenshot {
     path: PathBuf,
+    width: u32,
+    height: u32,
     bytes: u64,
 }
 
 impl std::fmt::Display for Screenshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}x{}, {:.1} MB", SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT, self.bytes as f64 / 1e6)
+        write!(f, "{}x{}, {:.1} MB", self.width, self.height, self.bytes as f64 / 1e6)
     }
 }
 
 /// Render `view` over a screenshot's extent and write the PNG: the frame
 /// goes through the same renderer the window uses (so the colours are the
-/// displayed mapping's), at the full size.
-fn screenshot_file(view: &View, step: f64) -> Result<Screenshot, String> {
-    let (width, height) = (SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT);
+/// displayed mapping's), at the full size, into the home directory.
+fn screenshot_file(view: &View, step: f64, resolution: ScreenshotResolution) -> Result<Screenshot, String> {
+    let (width, height) = (resolution.width, resolution.height);
     let pixels = render_screenshot(view, step, width, height);
+    let dir = user_dir();
+    // The home directory normally exists; creating it is a cheap guard for
+    // a stale/unusual $HOME or %USERPROFILE%.
+    let _ = std::fs::create_dir_all(&dir);
     let path = screenshot_path(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        &dir,
     );
     write_png(&path, &pixels, width, height).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-    Ok(Screenshot { path, bytes })
+    Ok(Screenshot { path, width, height, bytes })
 }
 
 /// The pixels of `view` over an image of `width × height` at `step` complex
@@ -1280,12 +1449,17 @@ fn render_screenshot(view: &View, step: f64, width: u32, height: u32) -> Vec<u32
 }
 
 /// The file a screenshot written now goes to: `zooman-<UTC stamp>.png`
-/// under `SCREENSHOT_DIR`, `-2`, `-3`… appended while the name is taken.
-fn screenshot_path(unix_secs: u64) -> PathBuf {
-    let base = format!("{SCREENSHOT_DIR}/zooman-{}", utc_stamp(unix_secs));
+/// under `dir`, `-2`, `-3`… appended while the name is taken.
+fn screenshot_path(unix_secs: u64, dir: &Path) -> PathBuf {
+    let stem = dir.join(format!("zooman-{}", utc_stamp(unix_secs)));
     (1..)
-        .map(|n| if n == 1 { format!("{base}.png") } else { format!("{base}-{n}.png") })
-        .map(PathBuf::from)
+        .map(|n| {
+            if n == 1 {
+                stem.with_extension("png")
+            } else {
+                PathBuf::from(format!("{}-{n}.png", stem.display()))
+            }
+        })
         .find(|path| !path.exists())
         .expect("a free name")
 }
@@ -1369,13 +1543,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut app = App::default();
     if args.iter().any(|a| a == "--last") {
-        match std::fs::read_to_string(LAST_VIEW_FILE).ok().and_then(|t| parse_handoff(&t)) {
+        let last_view_file = last_view_file();
+        match std::fs::read_to_string(&last_view_file).ok().and_then(|t| parse_handoff(&t)) {
             Some(view) => {
                 app.view = view.clone();
                 app.target = view;
             }
             None => eprintln!(
-                "--last: no readable view in {LAST_VIEW_FILE}; starting from the default view"
+                "--last: no readable view in {}; starting from the default view",
+                last_view_file.display()
             ),
         }
     }
@@ -2065,11 +2241,72 @@ mod app_tests {
     #[test]
     fn screenshot_step_covers_the_window() {
         let s = 1e-14;
-        assert_eq!(screenshot_step(s, 3200, 2000), s);
+        assert_eq!(screenshot_step(s, 3200, 2000, 3200, 2000), s);
         // 1280x720 (1.78): wider than 1.6 — the width maps.
-        assert!((screenshot_step(s, 1280, 720) - s * 1280.0 / 3200.0).abs() < 1e-30);
+        assert!((screenshot_step(s, 1280, 720, 3200, 2000) - s * 1280.0 / 3200.0).abs() < 1e-30);
         // 1000x1000: taller than 1.6 — the height maps.
-        assert!((screenshot_step(s, 1000, 1000) - s * 1000.0 / 2000.0).abs() < 1e-30);
+        assert!((screenshot_step(s, 1000, 1000, 3200, 2000) - s * 1000.0 / 2000.0).abs() < 1e-30);
+        // The same rule at 4K: a 16:9 window in a 16:9 image maps exactly.
+        assert_eq!(screenshot_step(s, 3840, 2160, 3840, 2160), s);
+        assert!((screenshot_step(s, 1280, 720, 3840, 2160) - s / 3.0).abs() < 1e-30);
+    }
+
+    /// The `S` prompt spans 1080p to 4K, in ascending order, and its
+    /// default is the historical 3200×2000.
+    #[test]
+    fn screenshot_resolutions_span_1080p_to_4k() {
+        let first = SCREENSHOT_RESOLUTIONS.first().expect("at least one size");
+        let last = SCREENSHOT_RESOLUTIONS.last().expect("at least one size");
+        assert_eq!((first.width, first.height), (1920, 1080));
+        assert_eq!((last.width, last.height), (3840, 2160));
+        assert!(SCREENSHOT_RESOLUTIONS
+            .windows(2)
+            .all(|pair| pair[0].width < pair[1].width && pair[0].height < pair[1].height));
+        let default = SCREENSHOT_RESOLUTIONS[DEFAULT_SCREENSHOT_INDEX];
+        assert_eq!((default.width, default.height), (3200, 2000));
+    }
+
+    /// Prompt digits pick by position; out-of-range and non-numeric keys
+    /// pick nothing (they leave the prompt open).
+    #[test]
+    fn screenshot_prompt_digits_pick_by_position() {
+        assert_eq!(screenshot_index_for_digit("1"), Some(0));
+        assert_eq!(screenshot_index_for_digit("3"), Some(DEFAULT_SCREENSHOT_INDEX));
+        assert_eq!(screenshot_index_for_digit("4"), Some(SCREENSHOT_RESOLUTIONS.len() - 1));
+        for bad in ["0", "5", "10", "", "x", " 1"] {
+            assert_eq!(screenshot_index_for_digit(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            screenshot_index_for_physical(&PhysicalKey::Code(KeyCode::Numpad1)),
+            Some(0)
+        );
+        assert_eq!(
+            screenshot_index_for_physical(&PhysicalKey::Code(KeyCode::Numpad4)),
+            Some(SCREENSHOT_RESOLUTIONS.len() - 1)
+        );
+        assert_eq!(
+            screenshot_index_for_physical(&PhysicalKey::Code(KeyCode::Numpad5)),
+            None
+        );
+    }
+
+    /// Screenshot files land in the directory given, and a taken name gets
+    /// a `-2`, `-3`… suffix instead of being overwritten.
+    #[test]
+    fn screenshot_path_lives_in_the_given_dir_and_avoids_taken_names() {
+        let dir = std::env::temp_dir()
+            .join(format!("zooman-screenshot-path-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = screenshot_path(1_709_164_800, &dir);
+        assert_eq!(first.parent(), Some(dir.as_path()));
+        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "zooman-20240229-000000.png");
+        std::fs::write(&first, []).unwrap();
+        let second = screenshot_path(1_709_164_800, &dir);
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "zooman-20240229-000000-2.png"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The screenshot's file name carries a UTC timestamp: known instants.
