@@ -1,0 +1,16 @@
+[package]
+name = "zooman"
+version = "0.3.0"
+edition = "2021"
+description = "Infinitely zoomable Mandelbrot fractal viewer with zoom-dependent color gradients"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+rayon = "1.12"
+png = "0.18"
+
+
+[profile.release]
+lto = true
+codegen-units = 1

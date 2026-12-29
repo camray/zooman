@@ -1,0 +1,2140 @@
+//! zooman — an infinitely zoomable Mandelbrot fractal viewer.
+//!
+//! Controls:
+//!   * Mouse wheel ..... zoom in / out toward the pointer
+//!   * Mouse drag ...... pan (grab the image and move it)
+//!   * Arrow keys ...... pan
+//!   * - / = ........... zoom out / in about the window centre
+//!   * R ............... reset the view
+//!   * C ............... swap to a random color palette
+//!   * A ............... toggle the slow color cycle
+//!   * S ............... save a 3200x2000 screenshot to /tmp
+//!   * Esc / Q ......... quit
+//!
+//! Rendering is done on the CPU with unbounded-precision fixed-point
+//! arithmetic (see [`crate::fxn`]) so the view stays resolvable at any zoom
+//! depth the f64 `scale` allows (~10^324×), and the color gradient shifts as
+//! the zoom level changes.
+//!
+//! Frames are rendered on a background thread. Input updates a *target*
+//! view; the main thread eases the displayed view toward it and hands the
+//! worker one job per animation step. The worker drops stale jobs, so the
+//! display always shows the newest frame the CPU can produce, and moving
+//! frames render at reduced resolution — a divisor that adapts to the
+//! measured frame time, so fast views move at full resolution. Reduced
+//! frames still cover the view's full extent (coarser pixels, same framing).
+
+// Step 1 of REWRITE.md: zero-allocation fixed-point — the core's number
+// type (step 9 retired the v1 modules it had lived alongside).
+#[allow(dead_code)]
+mod fxn;
+// Step 2 of REWRITE.md: reference orbit on FxN with cycle truncation and
+// buffer reuse.
+#[allow(dead_code)]
+mod orbit;
+// Step 3 of REWRITE.md: scalar perturbed + direct shading on FxN +
+// ReferenceOrbitN, plus the rayon-pool render path the app's worker uses.
+#[allow(dead_code)]
+mod shade;
+// Step 5 of REWRITE.md: AVX2 group loop with escape compaction, driven by
+// `shade`'s render path. Step 8's `simd_neon` is dispatched from here.
+mod simd;
+// Step 8 of REWRITE.md: NEON group loop for aarch64, dispatched from
+// `simd` alongside the AVX2 one; compiles out on other targets.
+#[cfg(target_arch = "aarch64")]
+mod simd_neon;
+// Step 9: the view model and the colour palettes — the v1 `fractal`, `fx`
+// and `reference` modules are retired here.
+mod view;
+mod palette;
+
+use std::io::BufWriter;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use winit::{
+    application::ApplicationHandler,
+    dpi::{PhysicalPosition, PhysicalSize},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    keyboard::{KeyCode, Key, NamedKey, PhysicalKey},
+    window::{Window, WindowAttributes, WindowId},
+};
+
+use crate::view::{View, BASE_SCALE};
+use crate::orbit::ReferenceOrbitN;
+
+/// Zoom factor applied per wheel notch (line-mode scrolling).
+const ZOOM_STEP: f64 = 1.3;
+/// Pan distance per arrow-key press, in screen pixels.
+const PAN_PX: f64 = 60.0;
+
+/// The `S` screenshot: the displayed view is rendered at this size and
+/// written under `SCREENSHOT_DIR` as `zooman-<UTC stamp>.png` — a lossless
+/// PNG (full 8-bit RGB, no palette quantisation) on a thread of its own.
+const SCREENSHOT_WIDTH: u32 = 3200;
+const SCREENSHOT_HEIGHT: u32 = 2000;
+const SCREENSHOT_DIR: &str = "/tmp";
+
+/// How fast the displayed view eases toward the target (exponential, per
+/// second); a single zoom settles in roughly a third of a second.
+const ANIM_RATE: f64 = 15.0;
+/// Moving frames render at 1/MOVE_DIV resolution until the worker's timing
+/// has told us better (see `moving_div`); the result is upscaled, then
+/// snapped sharp once it settles.
+const MOVE_DIV: u32 = 2;
+/// A moving frame may take up to this long before the next animation step
+/// is due; the divisor is the smallest of {1, 2, 4} whose estimated full-
+/// res frame time fits the budget.
+const MOVE_BUDGET_MS: f64 = 10.0;
+/// The settling full-res frame has no next-step deadline, so it gets a
+/// slightly looser budget — it only has to feel snappy, not hit the
+/// animation cadence.
+const SETTLE_BUDGET_MS: f64 = 16.0;
+/// Seconds for one full trip of the palette ramp while the color cycle
+/// runs (A) — its period. Slow enough to read as a shimmer of the whole
+/// image rather than a race through the spectrum.
+const CYCLE_PERIOD_S: f64 = 16.0;
+/// The color cycle's dispatch rate. The phase advances on every pump by
+/// wall-clock dt (4096 slots per CYCLE_PERIOD_S = 256 slots/s), so a
+/// display-rate pump renders the ramp's intermediate phases invisibly —
+/// the cycle dispatches at this rate instead: ~17 LUT slots per frame at
+/// 15 Hz, still a smooth shimmer, at a quarter of the display rate's CPU.
+const CYCLE_DISPATCH_HZ: f64 = 15.0;
+
+/// Depths at or above which the drag blit is disabled. Below it a pan is a
+/// pure translation of the previous frame and the blit matches a full render
+/// (the parity test covers BASE_SCALE and 1e-12). The worker's metadata gate
+/// (`shade::RenderMeta`: same colour mapping, same palette, unseeded) is
+/// what makes a blit exact; this depth gate is a conservative policy on top
+/// of it — at depth a pixel's verified colour can sit anywhere inside the
+/// verification tolerance relative to the new frame's reference, and the
+/// measured blit-vs-full mismatch there (`blit_deep_probe`: 42% / 55%
+/// near) read as a tear while panning. Deep pans render full frames instead.
+const BLIT_MAX_DEPTH: f64 = 10.0;
+/// `--dump` gives up after this long rather than spinning forever when the
+/// window never presents or can't be read back, and after this many
+/// consecutive failed attempts once a frame is due.
+const DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DUMP_MAX_ATTEMPTS: u32 = 10;
+/// Where the last view is handed off on quit, and what `--last` reads back.
+const LAST_VIEW_FILE: &str = "/tmp/zooman-last-view.txt";
+
+/// The hand-off text for a view. Two lines: a human-readable one (the f64
+/// readout — exact to ~1e-16 absolute, a sub-pixel position only down to
+/// ~1e-15 scale) and an exact one carrying the centres' full fixed-point
+/// digits, so a deep location restores to the pixel at any depth.
+fn handoff_text(view: &View) -> String {
+    let (cre, cim) = (view.center_re.to_f64(), view.center_im.to_f64());
+    format!(
+        "zooman view: center=({}, {}) scale={:e} zoom={:.3e} depth={:.1}\n\
+         zooman-exact center_re={}:{} center_im={}:{} scale={:x}\n",
+        cre,
+        cim,
+        view.scale,
+        BASE_SCALE / view.scale,
+        view.depth(),
+        view.center_re.frac,
+        view.center_re.to_hex(),
+        view.center_im.frac,
+        view.center_im.to_hex(),
+        view.scale.to_bits(),
+    )
+}
+
+/// A field's value from a hand-off line: the text after `name=` up to the
+/// next space or the end of the line.
+fn handoff_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let start = line.find(name)? + name.len();
+    let rest = &line[start..];
+    let end = rest.find(' ').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The view a hand-off text describes: from its exact line when there is
+/// one, else from the f64 readout (good to about a pixel at scales down to
+/// ~1e-15). `None` when the text is not a hand-off this build understands.
+fn parse_handoff(text: &str) -> Option<View> {
+    let mut view = if let Some(exact) = text.lines().find(|l| l.starts_with("zooman-exact ")) {
+        let scale = f64::from_bits(u64::from_str_radix(handoff_field(exact, "scale=")?, 16).ok()?);
+        let decode = |name: &str| -> Option<crate::fxn::FxN> {
+            let raw = handoff_field(exact, name)?;
+            let (frac, digits) = raw.split_once(':')?;
+            crate::fxn::FxN::from_hex(digits, frac.parse().ok()?)
+        };
+        View::from_exact(decode("center_re=")?, decode("center_im=")?, scale)
+    } else {
+        let line = text.lines().find(|l| l.starts_with("zooman view: center=("))?;
+        let inner = line.strip_prefix("zooman view: center=(")?;
+        let (pair, _) = inner.split_once(')')?;
+        let (re, im) = pair.split_once(',')?;
+        let scale = handoff_field(line, "scale=")?.parse::<f64>().ok()?;
+        if !usable_scale(scale) {
+            return None;
+        }
+        View::new(re.trim().parse().ok()?, im.trim().parse().ok()?, scale.min(crate::view::MAX_SCALE))
+    };
+    if !usable_scale(view.scale) {
+        return None;
+    }
+    // A hand-off written when zooming out further was allowed: restore it at
+    // the widest view there is now, the baseline.
+    view.scale = view.scale.min(crate::view::MAX_SCALE);
+    Some(view)
+}
+
+/// A scale a view can be built on (checked before anything sizes a grid
+/// from it: a corrupt hand-off must not reach the arithmetic): finite and
+/// positive, down to the smallest zoom level there is.
+fn usable_scale(scale: f64) -> bool {
+    scale.is_finite() && scale >= crate::view::MIN_SCALE
+}
+
+/// How close the centre displacement of a candidate drag-blit job must be
+/// to a whole number of pixels (in pixels). The pan moves the fixed-point
+/// centre by exact pixel multiples, so the residual is rounding dust many
+/// orders of magnitude below this; the gate exists to reject sub-pixel
+/// nudges, not to measure.
+const PAN_EPS_PX: f64 = 1e-6;
+
+/// User event the render worker sends when a frame is ready to present.
+#[derive(Clone, Copy)]
+struct FrameReady;
+
+/// One unit of work for the render worker.
+struct Job {
+    view: View,
+    /// Complex-plane units per pixel. Equals `view.scale` at full
+    /// resolution; scaled up by the resolution divisor while animating so
+    /// the reduced frame still covers the view's full extent.
+    step: f64,
+    width: u32,
+    height: u32,
+    /// Milliseconds the worker may spend on this frame before it is "late"
+    /// — the target the worker's pool size is fitted to. Moving frames get
+    /// the tight animation budget; the settling full-res frame is a one-off
+    /// and may take a little longer.
+    budget_ms: f64,
+    buf: Vec<u32>,
+    /// The palette generation this job renders under ([`palette::palette_gen`]
+    /// at dispatch time), rode back on the [`Frame`] so the presented copy
+    /// carries it — the drag blit compares generations to reject a blit of
+    /// the pre-swap colors.
+    palette_gen: u64,
+    /// Drag blit: the pixel offset `(dx, dy)` of this job's view against the
+    /// previously presented frame — `new(x, y) = old(x + dx, y − dy)` — when
+    /// the job is a pure integer-pixel pan of it (same size, same step, and
+    /// hence same depth, with the centre shifted by a whole number of
+    /// pixels). The worker then translates the previous frame's pixels and
+    /// renders only the newly exposed edge strips; `prev` carries those
+    /// pixels. `None`: a full render.
+    blit: Option<(i64, i64)>,
+    /// Metadata of the presented frame the blit source came from.
+    prev_meta: Option<shade::RenderMeta>,
+    /// The previously presented frame's pixels, when `blit` is set. They
+    /// ride the job out and the finished frame back, and the main thread
+    /// recycles them into the buffer pool once presented.
+    prev: Option<Vec<u32>>,
+}
+
+/// A rendered frame on its way back to the main thread.
+struct Frame {
+    buf: Vec<u32>,
+    width: u32,
+    height: u32,
+    /// The frame's CPU work: wall-clock render time × the number of pool
+    /// threads it ran on. Unlike the wall time this is (roughly) independent
+    /// of the pool size, which is what the moving-divisor logic needs to
+    /// compare frames rendered at different resolutions *and* different
+    /// parallelism.
+    work_ms: f64,
+    /// The job's view and step: kept with the frame so the main thread can
+    /// recognise a later job that is a pure pan of it (the drag blit).
+    view: View,
+    step: f64,
+    /// The palette generation the frame's pixels were rendered under.
+    palette_gen: u64,
+    /// Colour-mapping metadata (adaptive norm, seed skip, palette gen).
+    meta: shade::RenderMeta,
+    /// A drag-blit source this frame consumed, riding back for recycling.
+    prev: Option<Vec<u32>>,
+}
+
+/// The most recently presented frame, kept for the drag blit: a job that is
+/// a pure integer-pixel pan of it translates these pixels instead of
+/// re-rendering the whole frame.
+struct Presented {
+    view: View,
+    step: f64,
+    width: u32,
+    height: u32,
+    /// The palette generation the pixels carry — a later frame whose
+    /// generation differs was recolored, and its pixels must not blit.
+    palette_gen: u64,
+    meta: shade::RenderMeta,
+    buf: Vec<u32>,
+}
+
+#[derive(Default)]
+struct App {
+    /// The view currently on screen; eases toward `target` while animating.
+    view: View,
+    /// Where the input is heading — updated immediately by wheel/keys.
+    target: View,
+    animating: bool,
+    last_tick: Option<Instant>,
+    // The window is leaked (lives for the whole process) so that the
+    // softbuffer `Context`/`Surface` — which are generic over the window
+    // handle type — can be stored without lifetime acrobatics.
+    window: Option<&'static Window>,
+    gfx: Option<(
+        softbuffer::Context<&'static Window>,
+        softbuffer::Surface<&'static Window, &'static Window>,
+    )>,
+    cursor: PhysicalPosition<f64>,
+    /// Last cursor position while the left button is held (drag-panning);
+    /// `None` when no drag is in progress.
+    drag_last: Option<PhysicalPosition<f64>>,
+    /// The color cycle runs (A toggles): the ramp phase advances on the
+    /// display-rate pump by wall-clock dt.
+    cycling: bool,
+    /// The cycle phase (LUT slots) advanced so far, published to the render
+    /// worker through [`palette::set_cycle_phase`] each step. It persists
+    /// across toggles — switching the cycle off freezes the ramp where it
+    /// stands, the next press continues from there.
+    cycle_phase: f64,
+    /// When the last cycle step advanced the phase (dt between steps).
+    cycle_last: Option<Instant>,
+    /// When the cycle last dispatched a job (the dispatch throttle; the
+    /// phase timer is `cycle_last`).
+    cycle_dispatched_at: Option<Instant>,
+    size: PhysicalSize<u32>,
+    tx: Option<mpsc::Sender<Job>>,
+    rx: Option<mpsc::Receiver<Frame>>,
+    /// Recycled pixel buffers, so frames mostly don't allocate.
+    pool: Vec<Vec<u32>>,
+    /// The most recently presented frame — the drag blit's source. Its
+    /// buffer stays out of the pool while the frame is on screen (a later
+    /// pan job may claim it); it rides the next frame back when it does.
+    presented: Option<Presented>,
+    /// Dimensions of the most recently dispatched job; frames of any other
+    /// size are stale (the window moved while they were in flight).
+    last_dispatch: Option<(u32, u32)>,
+    /// Exponential moving average of the worker's frame cost, normalised to
+    /// the wall time a full-resolution frame would take on a whole-machine
+    /// pool — drives the divisor chosen while the view moves.
+    render_ms_ema: Option<f64>,
+    /// Logical cores the render worker's pool may use at most (same value
+    /// the worker sizes its pools with); the EMA is normalised against it.
+    nproc: usize,
+    /// Chosen reduced-resolution divisor while the view moves (1, 2 or 4);
+    /// 0 means "nothing measured yet" and reads as [`MOVE_DIV`]. Revised
+    /// with hysteresis as frame timings arrive (see `update_moving_div`).
+    moving_div: u32,
+    /// When set, quit after the window has been up for a moment and write
+    /// the on-screen pixels to this file as a PPM (debug/screenshot helper).
+    dump: Option<std::path::PathBuf>,
+    /// When the first frame was presented — the dump waits a moment past
+    /// this so the window has settled before being read back.
+    dump_start: Option<Instant>,
+    /// When dump mode started working (first redraw); anchors the overall
+    /// timeout so a window that never presents can't spin forever.
+    dump_since: Option<Instant>,
+    /// Consecutive failed read-back/write attempts since the dump became
+    /// due; gives up at [`DUMP_MAX_ATTEMPTS`].
+    dump_attempts: u32,
+    frames: u32,
+    /// A screenshot is rendering: further `S` presses (key repeat included)
+    /// are ignored until it is written.
+    screenshot_busy: Arc<AtomicBool>,
+}
+
+impl App {
+    fn spawn_render_worker(&mut self, proxy: EventLoopProxy<FrameReady>) {
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
+        self.tx = Some(job_tx.clone());
+        self.rx = Some(frame_rx);
+        let nproc = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 32);
+        self.nproc = nproc;
+        std::thread::Builder::new()
+            .name("render".to_string())
+            .spawn(move || {
+                // A dedicated pool, sized to the frame budget rather than to
+                // the machine: a moving frame that fits its budget on a few
+                // threads shouldn't wake every core 60 times a second and
+                // starve the main thread, the compositor, and the OS. The
+                // size converges on what the work actually needs from the
+                // measured frame times (see `adapt_pool`).
+                let mut threads = nproc;
+                let mut pool = build_pool(threads);
+                // The worker's reference orbit, kept across jobs so its
+                // storage buffers grow once and are reused (step 2's
+                // `build_into`); each frame rebuilds its prefix in place.
+                let mut orbit = ReferenceOrbitN::new();
+                while let Ok(mut job) = job_rx.recv() {
+                    // Keep only the newest job: anything already queued
+                    // behind it describes a view the user has moved past.
+                    // (The dropped job's blit source is lost with it — the
+                    // same fate as its destination buffer today.)
+                    while let Ok(next) = job_rx.try_recv() {
+                        job = next;
+                    }
+                    let t0 = Instant::now();
+                    // Drag blit: a pure integer-pixel pan of the frame on
+                    // screen translates its pixels and renders only the
+                    // exposed edge strips through the normal path.
+                    let blit = job.blit.take();
+                    let prev = job.prev.take();
+                    let prev_meta = job.prev_meta.take();
+                    let meta = match (&blit, prev.as_deref(), prev_meta) {
+                        (Some((dx, dy)), Some(src), Some(pm)) => shade::render_blit_in(
+                            &pool,
+                            &mut orbit,
+                            &job.view,
+                            job.step,
+                            job.width,
+                            job.height,
+                            src,
+                            pm,
+                            *dx,
+                            *dy,
+                            &mut job.buf,
+                        ),
+                        _ => shade::render_extents_in(
+                            &pool,
+                            &mut orbit,
+                            &job.view,
+                            job.step,
+                            job.width,
+                            job.height,
+                            &mut job.buf,
+                        ),
+                    };
+                    let render_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    // The pool size this frame actually ran on.
+                    let work_ms = render_ms * threads as f64;
+                    let desired = adapt_pool(threads, nproc, render_ms, job.budget_ms);
+                    if desired != threads {
+                        threads = desired;
+                        pool = build_pool(threads);
+                    }
+                    let frame = Frame {
+                        buf: job.buf,
+                        width: job.width,
+                        height: job.height,
+                        work_ms,
+                        view: job.view.clone(),
+                        step: job.step,
+                        palette_gen: job.palette_gen,
+                        meta,
+                        // The blit source rides back for recycling, whether
+                        // or not the render ended up using it.
+                        prev,
+                    };
+                    if frame_tx.send(frame).is_err() || proxy.send_event(FrameReady).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn render thread");
+    }
+
+    fn resize_surface(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if let Some((_, surface)) = self.gfx.as_mut() {
+            let w = NonZeroU32::new(size.width);
+            let h = NonZeroU32::new(size.height);
+            if let (Some(w), Some(h)) = (w, h) {
+                let _ = surface.resize(w, h);
+            }
+        }
+    }
+
+    fn redraw(&self) {
+        if let Some(window) = self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn update_title(&self) {
+        if let Some(window) = self.window {
+            let zoom = BASE_SCALE / self.target.scale;
+            // The centre is the f64 readout of the fixed-point value: shortest
+            // round-tripping form, exact to ~2e-16 absolute — a sub-pixel
+            // indicator down to ~1e-15 scale, coarser deeper (the fixed-point
+            // centre carries more digits than an f64 title can show).
+            let (cre, cim) = (self.target.center_re.to_f64(), self.target.center_im.to_f64());
+            window.set_title(&format!(
+                "zooman — zoom ×{:.3e} · depth {:.1} decades · center {},{}i · scroll to zoom, R resets",
+                zoom,
+                self.target.depth(),
+                cre,
+                cim
+            ));
+        }
+    }
+
+    /// On quit, hand the current location to the user: print it and write it to
+    /// a file. The file is the durable copy (the system clipboard is
+    /// owner-based — a selection set by a process dies with that process — so
+    /// there is no clipboard hand-off here), and `--last` starts the next
+    /// session there. See [`handoff_text`] for the two lines it holds.
+    fn save_last_view(&self) {
+        let text = handoff_text(&self.target);
+        println!("{}", text.lines().next().unwrap_or(""));
+        let _ = std::fs::write(LAST_VIEW_FILE, text);
+    }
+
+    /// Start (or extend) the glide toward `target`.
+    fn begin_move(&mut self) {
+        self.animating = true;
+        self.last_tick = None;
+        self.redraw();
+    }
+
+    /// Zoom the target by `factor`, keeping the complex point under screen
+    /// pixel (`mx`, `my`) fixed, and glide there. The wheel anchors at the
+    /// pointer, the zoom keys at the window centre. At the scale limits the
+    /// clamp leaves the target where it was — no glide is started then.
+    fn zoom_target_at(&mut self, factor: f64, mx: f64, my: f64) {
+        let size = self.size;
+        let before = self.target.scale;
+        self.target.zoom_at(factor, mx, my, size.width, size.height);
+        if self.target.scale != before {
+            self.begin_move();
+            self.update_title();
+        }
+    }
+
+    /// Zoom about the window centre — what the zoom keys do.
+    fn zoom_target_centre(&mut self, factor: f64) {
+        self.zoom_target_at(factor, self.size.width as f64 * 0.5, self.size.height as f64 * 0.5);
+    }
+
+    /// `S`: render the displayed view at [`SCREENSHOT_WIDTH`]×[`SCREENSHOT_HEIGHT`]
+    /// and write it to [`SCREENSHOT_DIR`]. The work runs on a thread of its
+    /// own, so the display pipeline is never blocked or handed a job that
+    /// would be dropped as stale; one screenshot renders at a time.
+    fn take_screenshot(&self) {
+        if self.screenshot_busy.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let view = self.view.clone();
+        let step = screenshot_step(view.scale, self.size.width, self.size.height);
+        let busy = Arc::clone(&self.screenshot_busy);
+        let spawned = std::thread::Builder::new()
+            .name("screenshot".to_string())
+            .spawn(move || {
+                // Cleared when the thread ends, however it ends — a failed
+                // render must not leave screenshots switched off.
+                let _release = ScreenshotBusy(busy);
+                let t0 = Instant::now();
+                match screenshot_file(&view, step) {
+                    Ok(report) => println!(
+                        "screenshot: {} ({}, {:.2} s)",
+                        report.path.display(),
+                        report,
+                        t0.elapsed().as_secs_f64()
+                    ),
+                    Err(e) => eprintln!("screenshot failed: {e}"),
+                }
+            });
+        if spawned.is_err() {
+            self.screenshot_busy.store(false, Ordering::Release);
+        }
+    }
+
+    fn pan_target(&mut self, dpx: f64, dpy: f64) {
+        self.target.pan(dpx, dpy);
+        self.begin_move();
+    }
+
+    /// Drag-pan: carry the image with the cursor. Both the displayed view
+    /// and the target shift by the same delta, so the picture sticks to the
+    /// pointer 1:1 while any in-flight zoom ease — which works on the
+    /// view→target difference — carries on undisturbed.
+    fn drag_pan(&mut self, dx: f64, dy: f64) {
+        // Screen y grows downward while the imaginary axis grows upward,
+        // and moving the centre right/down slides the image the opposite
+        // way — hence the negated deltas.
+        let dpx = -dx;
+        let dpy = -dy;
+        self.target.pan(dpx, dpy);
+        self.view.pan(dpx, dpy);
+        self.begin_move();
+    }
+
+    /// Ease the displayed view toward the target; snap and stop when close.
+    /// Scale interpolates geometrically; the centre follows the anchor-
+    /// preserving trajectory by easing with the fraction of the *scale* gap
+    /// this frame covers, which keeps the complex point under the cursor
+    /// pinned on screen. Returns true if the view settled this frame.
+    fn step_animation(&mut self) -> bool {
+        if !self.animating {
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.1));
+        self.last_tick = Some(now);
+        let k = 1.0 - (-ANIM_RATE * dt).exp();
+        let ratio = self.target.scale / self.view.scale;
+        let s0 = self.view.scale;
+        self.view.scale = s0 * ratio.powf(k);
+        // Centre fraction for this frame: how far along the total scale gap
+        // (view → target) the geometric ease landed. Zooming with the centre
+        // pinned to the cursor moves it linearly in scale, so easing the
+        // centre by the same fraction keeps that pin exact. Pan-only moves
+        // leave the scales exactly equal — fall back to the ease fraction.
+        let denom = self.target.scale - s0;
+        let f = if denom.abs() > 1e-12 * s0 {
+            (self.view.scale - s0) / denom
+        } else {
+            k
+        };
+        self.view.center_re = self
+            .view
+            .center_re
+            .add(&self.target.center_re.sub(&self.view.center_re).mul_f64(f));
+        self.view.center_im = self
+            .view
+            .center_im
+            .add(&self.target.center_im.sub(&self.view.center_im).mul_f64(f));
+        let dr = self.target.center_re.sub(&self.view.center_re).to_f64();
+        let di = self.target.center_im.sub(&self.view.center_im).to_f64();
+        let settled =
+            ratio.ln().abs() < 2e-3 && dr * dr + di * di < (0.25 * self.view.scale).powi(2);
+        if settled {
+            self.view = self.target.clone();
+            self.animating = false;
+            self.last_tick = None;
+            // The title carries the centre, which a pan changes, so refresh it
+            // on every settle (the old zoom/depth-only title skipped this).
+            self.update_title();
+            return true;
+        }
+        false
+    }
+
+    /// The reduced-resolution divisor in effect for moving frames.
+    fn moving_div(&self) -> u32 {
+        if self.moving_div == 0 {
+            MOVE_DIV // nothing measured yet: start at half res
+        } else {
+            self.moving_div
+        }
+    }
+
+    /// Revise the moving-frame divisor from the latest frame timing. The
+    /// decision has hysteresis — coarsen only when the current divisor
+    /// clearly misses the budget (> 1.4×), refine only when the smaller one
+    /// fits comfortably (≤ 0.7×) — so a borderline view parks on one
+    /// divisor instead of alternating between sharp and soft frames
+    /// mid-zoom. `render_ms_ema` is normalised to full resolution, so
+    /// `ema / d` estimates the frame time at divisor `d`.
+    fn update_moving_div(&mut self) {
+        let Some(e) = self.render_ms_ema else {
+            return; // nothing measured yet: keep the current divisor
+        };
+        if self.moving_div == 0 {
+            self.moving_div = MOVE_DIV;
+        }
+        while self.moving_div < 4 && e / self.moving_div as f64 > MOVE_BUDGET_MS * 1.4 {
+            self.moving_div *= 2;
+        }
+        while self.moving_div > 1 && e / (self.moving_div / 2) as f64 <= MOVE_BUDGET_MS * 0.7 {
+            self.moving_div /= 2;
+        }
+    }
+
+    fn dispatch_job(&mut self) {
+        let (w, h) = (self.size.width, self.size.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        // A drag counts as "moving" even though the view and target stay in
+        // lockstep (and so would otherwise settle every frame at full res):
+        // the reduced-resolution divisor adapts to the machine just like it
+        // does for zooming, and the release snaps back to full resolution.
+        let moving = self.animating || self.drag_last.is_some();
+        let (rw, rh) = if moving {
+            let d = self.moving_div();
+            (w.div_ceil(d), h.div_ceil(d))
+        } else {
+            (w, h)
+        };
+        // The reduced buffer must cover the same complex-plane extent as the
+        // window, so each of its pixels stands for `d` window pixels' worth
+        // of plane (exactly: window width × scale, spread over `rw` pixels).
+        let step = self.view.scale * w as f64 / rw as f64;
+        let budget_ms = if moving { MOVE_BUDGET_MS } else { SETTLE_BUDGET_MS };
+        let mut buf = self.pool.pop().unwrap_or_default();
+        let need = (rw * rh) as usize;
+        buf.reserve(need.saturating_sub(buf.len()));
+        // Safety: the render worker writes every element of the slice it is
+        // handed before anything reads it, so the (possibly recycled,
+        // possibly oversized) buffer never needs zero-filling — and keeping
+        // the old length's capacity avoids a multi-megabyte realloc every
+        // time the moving divisor flips.
+        #[allow(clippy::uninit_vec)] // the render overwrites the whole slice
+        unsafe { buf.set_len(need) };
+        // Drag blit: if the frame on screen is a pure integer-pixel pan of
+        // this job's view, hand the worker its pixels to translate; it
+        // renders only the exposed edge strips. The presented frame's
+        // buffer rides along in the job (and back in the finished frame)
+        // instead of going to the pool. A cycling frame is never a blit:
+        // the view hasn't moved — a zero-offset blit would just copy the
+        // previous phase's colors over the whole frame — the phase change
+        // is what the render is for.
+        let blit = if self.cycling {
+            None
+        } else if (BASE_SCALE / step).log10() < BLIT_MAX_DEPTH {
+            self.blit_offset(rw, rh, step)
+        } else {
+            None // deep: the blit body would mismatch a full render (see BLIT_MAX_DEPTH)
+        };
+        let (prev, prev_meta) = if blit.is_some() {
+            match self.presented.take() {
+                Some(p) => (Some(p.buf), Some(p.meta)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        self.last_dispatch = Some((rw, rh));
+        let _ = tx.send(Job {
+            view: self.view.clone(),
+            step,
+            width: rw,
+            height: rh,
+            budget_ms,
+            buf,
+            palette_gen: palette::palette_gen(),
+            blit,
+            prev_meta,
+            prev,
+        });
+    }
+
+    /// The drag-blit offset of a job at (`rw`, `rh`, `step`) against the
+    /// presented frame, if the job is a pure pan of it: same size and same
+    /// step — which pins the depth, hence the palette — and the view centre
+    /// displaced by a whole number of pixels, `new(x, y) = old(x + dx,
+    /// y − dy)`. The centre lives in exact fixed-point and the pan moves it
+    /// by whole pixel multiples, so any residual is rounding dust; anything
+    /// else (a zoom, a resize, a divisor flip, a sub-pixel nudge) is a full
+    /// render. So is a palette swap: the presented pixels carry the
+    /// generation they were rendered under, and a blit of an older
+    /// generation's frame would copy the previous gradient over the
+    /// recolored one — even at a zero offset, the view having never moved.
+    fn blit_offset(&self, rw: u32, rh: u32, step: f64) -> Option<(i64, i64)> {
+        let p = self.presented.as_ref()?;
+        if p.width != rw || p.height != rh || p.step != step {
+            return None;
+        }
+        if p.palette_gen != palette::palette_gen() {
+            return None; // the pixels carry an older palette
+        }
+        let dx_f = self.view.center_re.sub(&p.view.center_re).to_f64() / step;
+        let dy_f = self.view.center_im.sub(&p.view.center_im).to_f64() / step;
+        let (dx, dy) = (dx_f.round() as i64, dy_f.round() as i64);
+        if (dx_f - dx as f64).abs() > PAN_EPS_PX || (dy_f - dy as f64).abs() > PAN_EPS_PX {
+            return None; // not a whole number of pixels
+        }
+        // A shift of a whole frame or more leaves no blitted body at all —
+        // the strips would cover the frame, so a full render is simpler.
+        if dx.unsigned_abs() >= rw as u64 || dy.unsigned_abs() >= rh as u64 {
+            return None;
+        }
+        Some((dx, dy))
+    }
+
+    /// Present the newest finished frame (if any) into the window surface,
+    /// nearest-neighbour upscaled when it rendered at reduced resolution.
+    fn present_ready(&mut self) {
+        let Some(rx) = self.rx.as_mut() else {
+            return;
+        };
+        let mut latest: Option<Frame> = None;
+        while let Ok(frame) = rx.try_recv() {
+            if let Some(old) = latest {
+                self.pool.push(old.buf);
+                if let Some(prev) = old.prev {
+                    self.pool.push(prev);
+                }
+            }
+            // Track the CPU's render speed, normalised to full resolution,
+            // whatever the frame's staleness turns out to be. The divisor
+            // thresholds were tuned against wall times on a full-machine
+            // pool, so the frame's CPU *work* (wall × threads) is divided by
+            // the core count: a frame rendered on a small pool measures the
+            // same machine speed as the same work on a big one, and the
+            // divisor can't be driven upward just because the pool shrank.
+            let full_px = self.size.width as f64 * self.size.height as f64;
+            let frame_px = frame.width as f64 * frame.height as f64;
+            if full_px > 0.0 && frame_px > 0.0 {
+                let eq = frame.work_ms * full_px / frame_px / self.nproc.max(1) as f64;
+                self.render_ms_ema = Some(self.render_ms_ema.map_or(eq, |e| 0.75 * e + 0.25 * eq));
+            }
+            latest = Some(frame);
+        }
+        // Re-pick the moving-frame divisor from the fresh timing (after the
+        // receiver borrow ends).
+        self.update_moving_div();
+        let Some(frame) = latest else {
+            return;
+        };
+        // Only frames of the size we last asked for are current; anything
+        // else is stale (the window moved, or a newer job is in flight).
+        let current = self.last_dispatch.is_some_and(|(w, h)| frame.width == w && frame.height == h);
+        let Some((_, surface)) = self.gfx.as_mut() else {
+            if current {
+                self.pool.push(frame.buf);
+                if let Some(prev) = frame.prev {
+                    self.pool.push(prev);
+                }
+            }
+            return;
+        };
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            self.pool.push(frame.buf);
+            if let Some(prev) = frame.prev {
+                self.pool.push(prev);
+            }
+            return;
+        };
+        let (bw, bh) = (buffer.width().get(), buffer.height().get());
+        if !current || bw == 0 || bh == 0 || frame.width > bw || frame.height > bh {
+            self.pool.push(frame.buf);
+            if let Some(prev) = frame.prev {
+                self.pool.push(prev);
+            }
+            return;
+        }
+        blit_nearest(&frame.buf, &mut buffer, frame.width, frame.height, bw, bh);
+        let _ = buffer.present();
+        self.frames += 1;
+        // Keep this frame as the drag blit's source; the one it replaces
+        // goes back to the pool — unless a dispatch already claimed it as a
+        // blit source, in which case it rides back in `frame.prev` above.
+        let old = self.presented.replace(Presented {
+            view: frame.view,
+            step: frame.step,
+            width: frame.width,
+            height: frame.height,
+            palette_gen: frame.palette_gen,
+            meta: frame.meta,
+            buf: frame.buf,
+        });
+        if let Some(old) = old {
+            self.pool.push(old.buf);
+        }
+        if let Some(prev) = frame.prev {
+            self.pool.push(prev);
+        }
+        if self.dump.is_some() && self.dump_start.is_none() {
+            self.dump_start = Some(Instant::now());
+        }
+    }
+
+    /// Read back the presented window contents (X11 only) and save as PPM.
+    /// `Ok(())` on success; `Err` carries a human-readable reason for the
+    /// caller to report (retried from `RedrawRequested` until then).
+    fn dump_to_file(&mut self) -> Result<(), String> {
+        let Some((_, surface)) = self.gfx.as_mut() else {
+            return Err("no surface".to_string());
+        };
+        let Ok(pixels) = surface.fetch() else {
+            return Err("window read-back failed (surface.fetch)".to_string());
+        };
+        let Some(path) = self.dump.as_ref() else {
+            return Ok(());
+        };
+        let (w, h) = (self.size.width, self.size.height);
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        let _ = write!(file, "P6\n{w} {h}\n255\n");
+        let mut bytes = Vec::with_capacity(pixels.len() * 3);
+        for &p in &pixels {
+            bytes.push((p >> 16) as u8);
+            bytes.push((p >> 8) as u8);
+            bytes.push(p as u8);
+        }
+        file.write_all(&bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        println!("dumped {w}x{h} window to {}", path.display());
+        self.dump = None;
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<FrameReady> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = WindowAttributes::default().with_title("zooman");
+        let window: &'static Window = Box::leak(Box::new(
+            event_loop.create_window(attributes).expect("create window"),
+        ));
+        let context = softbuffer::Context::new(window).expect("softbuffer context");
+        let surface = softbuffer::Surface::new(&context, window).expect("softbuffer surface");
+
+        let size = window.inner_size();
+
+        self.window = Some(window);
+        self.gfx = Some((context, surface));
+        // Start with the cursor at the window center so that a wheel scroll
+        // before the first mouse move zooms toward the middle, not the corner.
+        self.cursor = PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0);
+        self.resize_surface(size);
+        self.size = size;
+        self.update_title();
+        self.dispatch_job();
+        self.redraw();
+    }
+
+    /// The render worker finished a frame.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: FrameReady) {
+        self.present_ready();
+        if self.animating {
+            self.redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.save_last_view();
+                event_loop.exit();
+            }
+
+            WindowEvent::Resized(size) => {
+                self.resize_surface(size);
+                self.size = size;
+                self.dispatch_job();
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(window) = self.window {
+                    let size = window.inner_size();
+                    self.resize_surface(size);
+                    self.size = size;
+                }
+                self.dispatch_job();
+                self.redraw();
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = position;
+                if let Some(last) = self.drag_last {
+                    let dx = position.x - last.x;
+                    let dy = position.y - last.y;
+                    if dx != 0.0 || dy != 0.0 {
+                        self.drag_pan(dx, dy);
+                    }
+                    self.drag_last = Some(position);
+                }
+            }
+
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => self.drag_last = Some(self.cursor),
+                        ElementState::Released => {
+                            if self.drag_last.take().is_some() {
+                                // Run one more animation step: with the drag
+                                // over, the settle path dispatches a
+                                // full-res frame of the final position.
+                                self.animating = true;
+                                self.redraw();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A drag that outlives focus loss would keep panning on the
+            // next cursor move; drop it instead.
+            WindowEvent::Focused(false) => {
+                self.drag_last = None;
+            }
+
+            WindowEvent::MouseWheel { delta, .. } => {
+                let Some(factor) = wheel_factor(delta) else {
+                    return;
+                };
+                if self.window.is_some() {
+                    // Zoom the *target*; the displayed view eases toward it,
+                    // so successive notches compound while the glide runs.
+                    self.zoom_target_at(factor, self.cursor.x, self.cursor.y);
+                }
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.save_last_view();
+                        event_loop.exit();
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => self.pan_target(-PAN_PX, 0.0),
+                    Key::Named(NamedKey::ArrowRight) => self.pan_target(PAN_PX, 0.0),
+                    Key::Named(NamedKey::ArrowUp) => self.pan_target(0.0, -PAN_PX),
+                    Key::Named(NamedKey::ArrowDown) => self.pan_target(0.0, PAN_PX),
+                    // Zoom keys: one wheel notch per press, about the window
+                    // centre (the keyboard has no pointer to anchor to).
+                    Key::Character(c) if key_zoom_factor(c.as_str()).is_some() => {
+                        let factor = key_zoom_factor(c.as_str()).expect("guarded");
+                        self.zoom_target_centre(factor);
+                    }
+                    // The numpad `+` / `-` keys report a character only with
+                    // NumLock on; their physical keys are recognised too.
+                    _ if is_numpad_zoom(&event.physical_key).is_some() => {
+                        let factor = is_numpad_zoom(&event.physical_key).expect("guarded");
+                        self.zoom_target_centre(factor);
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                        self.target = View::default();
+                        self.begin_move();
+                        self.update_title();
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                        // Random palette swap: new phase offsets, one new
+                        // frame. No ease involved — the view doesn't move,
+                        // so a plain dispatch renders it full-res unless a
+                        // drag/zoom is already in flight (then it rides the
+                        // moving divisor like any moving frame, and snaps
+                        // sharp on settle). The drag blit can't copy the
+                        // old colors over the swap: the presented frame's
+                        // palette generation lags, which gates it off.
+                        palette::randomize();
+                        self.dispatch_job();
+                        self.redraw();
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                        // Toggle the color cycle: the ramp phase advances by
+                        // wall-clock dt on the display-rate pump, one full
+                        // trip per CYCLE_PERIOD_S, freezing wherever the
+                        // toggle stops it. The first dispatch goes out right
+                        // away (the pump takes over from there); a cycling
+                        // job is never a drag blit (see `dispatch_job`).
+                        self.cycling = !self.cycling;
+                        self.cycle_last = Some(Instant::now());
+                        self.cycle_dispatched_at = None;
+                        self.dispatch_job();
+                        self.redraw();
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("q") => {
+                        self.save_last_view();
+                        event_loop.exit();
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("s") => self.take_screenshot(),
+                    _ => {}
+                }
+            }
+
+            WindowEvent::RedrawRequested => {
+                let settled = self.step_animation();
+                // The color cycle advances on the same display-rate pump,
+                // by wall-clock dt so it runs at the same speed whatever
+                // the frame cost is. It never sets `animating` — the view
+                // doesn't move — so a running cycle doesn't drag the
+                // moving-divisor machinery in. The phase advances every pump so
+                // the ramp's speed never depends on the throttle; the dispatch
+                // rides CYCLE_DISPATCH_HZ — ~17 LUT slots per frame at 15 Hz,
+                // still a smooth shimmer at a quarter of the display rate's CPU.
+                let mut cycle_due = false;
+                if self.cycling {
+                    let now = Instant::now();
+                    let dt = self
+                        .cycle_last
+                        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.1));
+                    self.cycle_last = Some(now);
+                    let period = palette::PALETTE_LUT as f64;
+                    self.cycle_phase =
+                        (self.cycle_phase + period / CYCLE_PERIOD_S * dt).rem_euclid(period);
+                    palette::set_cycle_phase(self.cycle_phase);
+                    cycle_due = self.cycle_dispatched_at.is_none_or(|t| {
+                        now.saturating_duration_since(t).as_secs_f64() >= 1.0 / CYCLE_DISPATCH_HZ
+                    });
+                    if cycle_due {
+                        self.cycle_dispatched_at = Some(now);
+                    }
+                }
+                // One job per animation step; the worker keeps only the
+                // newest, so lag just skips intermediate frames. The settling
+                // frame dispatches too — at full resolution — so the screen
+                // never keeps showing the last reduced-res moving frame.
+                // A cycling frame dispatches on the throttle's due frames only; an animating
+                // cycle still dispatches every pump through the animating term.
+                if self.animating || cycle_due || settled {
+                    self.dispatch_job();
+                }
+                self.present_ready();
+                if self.animating || self.cycling {
+                    // Keep the animation pumping at display rate.
+                    self.redraw();
+                }
+                if self.dump.is_some() {
+                    self.dump_since.get_or_insert_with(Instant::now);
+                    let due = self
+                        .dump_start
+                        .is_some_and(|s| s.elapsed() >= std::time::Duration::from_millis(800));
+                    let timed_out = self
+                        .dump_since
+                        .is_some_and(|s| s.elapsed() >= DUMP_TIMEOUT);
+                    let mut failure: Option<String> = None;
+                    if due {
+                        match self.dump_to_file() {
+                            Ok(()) => event_loop.exit(),
+                            Err(e) => {
+                                self.dump_attempts += 1;
+                                if self.dump_attempts >= DUMP_MAX_ATTEMPTS || timed_out {
+                                    failure = Some(e);
+                                }
+                            }
+                        }
+                    } else if timed_out {
+                        failure = Some(match self.dump_start {
+                            Some(_) => "window did not settle before the dump timeout".into(),
+                            None => "no frame was ever presented to the window".into(),
+                        });
+                    }
+                    match failure {
+                        // Unreadable window or bad output path: report and
+                        // fail instead of spinning forever.
+                        Some(e) => {
+                            eprintln!("--dump failed: {e}");
+                            std::process::exit(1);
+                        }
+                        // Not due yet (or the window isn't readable yet):
+                        // keep pumping frames until the dump succeeds.
+                        None => self.redraw(),
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+}
+
+/// A rayon pool of `threads` worker threads.
+fn build_pool(threads: usize) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("build rayon pool")
+}
+
+/// The pool size the next frame should run on, given how long the last one
+/// took. `render_ms` was produced by `threads` pools, so `render_ms ·
+/// threads` approximates the frame's total CPU work; spreading that over
+/// the budget gives the thread count that would just fit it. The change is
+/// gated by 2× hysteresis in both directions — a pool rebuild spawns or
+/// joins threads, so the size should only move when the current one is
+/// clearly too big (wasting cores) or clearly too small (missing budget).
+fn adapt_pool(threads: usize, nproc: usize, render_ms: f64, budget_ms: f64) -> usize {
+    let work_ms = render_ms * threads as f64;
+    let desired = (work_ms / budget_ms.max(1.0)).ceil().clamp(2.0, nproc as f64) as usize;
+    if desired >= threads * 2 || desired * 2 <= threads {
+        desired
+    } else {
+        threads
+    }
+}
+
+/// Copy `src` (sw×sh) into `dst` (dw×dh) with nearest-neighbour sampling;
+/// a plain memcpy when the sizes already match.
+fn blit_nearest(src: &[u32], dst: &mut [u32], sw: u32, sh: u32, dw: u32, dh: u32) {
+    if sw == dw && sh == dh {
+        dst.copy_from_slice(src);
+        return;
+    }
+    // Exact integer upscale: each source pixel becomes a solid run of
+    // `dx` identical destination pixels, so one source load feeds `dx`
+    // stores instead of a gather (and a column-index load) per
+    // destination pixel.
+    if dw >= sw && dh >= sh && dw.is_multiple_of(sw) && dh.is_multiple_of(sh) {
+        let dx = (dw / sw) as usize;
+        let dyf = (dh / sh) as usize;
+        for (dy, out) in dst.chunks_mut(dw as usize).enumerate() {
+            let row = &src[(dy / dyf) * sw as usize..];
+            for (run, &s) in out.chunks_exact_mut(dx).zip(row) {
+                run.fill(s);
+            }
+        }
+        return;
+    }
+    // General case (fractional or downscale): column indices once
+    // (dw divisions) instead of one per pixel — the inner loop is then
+    // a pure gather.
+    let cols: Vec<u32> = (0..dw).map(|x| x * sw / dw).collect();
+    for dy in 0..dh as usize {
+        let sy = (dy * sh as usize) / dh as usize;
+        let row = &src[sy * sw as usize..];
+        let out = &mut dst[dy * dw as usize..];
+        for (px, &sxi) in out.iter_mut().zip(cols.iter()) {
+            *px = row[sxi as usize];
+        }
+    }
+}
+
+/// The zoom factor of the numpad `+` / `-` physical keys (the same
+/// notches as [`key_zoom_factor`]); `None` for any other key.
+fn is_numpad_zoom(key: &PhysicalKey) -> Option<f64> {
+    match key {
+        PhysicalKey::Code(KeyCode::NumpadAdd) => Some(1.0 / ZOOM_STEP),
+        PhysicalKey::Code(KeyCode::NumpadSubtract) => Some(ZOOM_STEP),
+        _ => None,
+    }
+}
+
+/// The zoom factor of a zoom key: `-` (or its shifted `_`) zooms out one
+/// wheel notch, `=` (or `+`) zooms in — the same factor the wheel uses.
+/// `None` for any other key.
+fn key_zoom_factor(key: &str) -> Option<f64> {
+    match key {
+        "-" | "_" => Some(ZOOM_STEP),
+        "=" | "+" => Some(1.0 / ZOOM_STEP),
+        _ => None,
+    }
+}
+
+/// Complex-plane units per screenshot pixel. The image covers at least the
+/// window's extent in both directions, centred on the view: a window with a
+/// wider aspect than the image's maps its width onto the image's width, a
+/// taller one its height (so nothing on screen is cut off).
+fn screenshot_step(scale: f64, win_w: u32, win_h: u32) -> f64 {
+    let by_width = scale * win_w as f64 / SCREENSHOT_WIDTH as f64;
+    let by_height = scale * win_h as f64 / SCREENSHOT_HEIGHT as f64;
+    by_width.max(by_height)
+}
+
+/// Clears the screenshot busy flag when dropped (the rendering thread's exit
+/// guard, panic included).
+struct ScreenshotBusy(Arc<AtomicBool>);
+
+impl Drop for ScreenshotBusy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A screenshot and where it went.
+struct Screenshot {
+    path: PathBuf,
+    bytes: u64,
+}
+
+impl std::fmt::Display for Screenshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}, {:.1} MB", SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT, self.bytes as f64 / 1e6)
+    }
+}
+
+/// Render `view` over a screenshot's extent and write the PNG: the frame
+/// goes through the same renderer the window uses (so the colours are the
+/// displayed mapping's), at the full size.
+fn screenshot_file(view: &View, step: f64) -> Result<Screenshot, String> {
+    let (width, height) = (SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT);
+    let pixels = render_screenshot(view, step, width, height);
+    let path = screenshot_path(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    write_png(&path, &pixels, width, height).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    Ok(Screenshot { path, bytes })
+}
+
+/// The pixels of `view` over an image of `width × height` at `step` complex
+/// units per pixel, centred on the view (`0x00RRGGBB`, row-major).
+fn render_screenshot(view: &View, step: f64, width: u32, height: u32) -> Vec<u32> {
+    let mut pixels = vec![0u32; (width * height) as usize];
+    shade::render_extents(view, step, width, height, &mut pixels);
+    pixels
+}
+
+/// The file a screenshot written now goes to: `zooman-<UTC stamp>.png`
+/// under `SCREENSHOT_DIR`, `-2`, `-3`… appended while the name is taken.
+fn screenshot_path(unix_secs: u64) -> PathBuf {
+    let base = format!("{SCREENSHOT_DIR}/zooman-{}", utc_stamp(unix_secs));
+    (1..)
+        .map(|n| if n == 1 { format!("{base}.png") } else { format!("{base}-{n}.png") })
+        .map(PathBuf::from)
+        .find(|path| !path.exists())
+        .expect("a free name")
+}
+
+/// A UTC timestamp `YYYYMMDD-HHMMSS` for a unix time (no calendar
+/// dependency: the civil date from days since the epoch, Hinnant's method).
+fn utc_stamp(unix_secs: u64) -> String {
+    let (days, secs_of_day) = (unix_secs / 86400, unix_secs % 86400);
+    let (year, month, day) = civil_from_days(days as i64);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+/// The (year, month, day) of a day count since 1970-01-01.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let day_of_era = z - era * 146097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month as u32, day as u32)
+}
+
+/// Write `pixels` (`0x00RRGGBB`, row-major) as a PNG with full 8-bit RGB —
+/// one byte per channel exactly as rendered, no palette quantisation, so the
+/// image is lossless (PNG's deflate only removes redundancy). The encoder's
+/// balanced setting costs a fraction of a second on its own thread for files
+/// 13–50% smaller than the fast one (0.3–3.6 MB for a 6.4-megapixel frame).
+fn write_png(path: &Path, pixels: &[u32], width: u32, height: u32) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Balanced);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for &p in pixels {
+        rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+    }
+    writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Map a wheel delta to a zoom factor: < 1 zooms in, > 1 zooms out.
+fn wheel_factor(delta: MouseScrollDelta) -> Option<f64> {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => {
+            if y > 0.0 {
+                Some(1.0 / ZOOM_STEP)
+            } else if y < 0.0 {
+                Some(ZOOM_STEP)
+            } else {
+                None
+            }
+        }
+        MouseScrollDelta::PixelDelta(pos) => {
+            let y = pos.y;
+            if y != 0.0 {
+                Some((-y * 0.004).exp())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--profile") {
+        return profile();
+    }
+    let mut app = App::default();
+    if args.iter().any(|a| a == "--last") {
+        match std::fs::read_to_string(LAST_VIEW_FILE).ok().and_then(|t| parse_handoff(&t)) {
+            Some(view) => {
+                app.view = view.clone();
+                app.target = view;
+            }
+            None => eprintln!(
+                "--last: no readable view in {LAST_VIEW_FILE}; starting from the default view"
+            ),
+        }
+    }
+    if args.first().map(String::as_str) == Some("--dump") {
+        if let Some(path) = args.get(1) {
+            app.dump = Some(std::path::PathBuf::from(path));
+        }
+    }
+    let event_loop = EventLoop::<FrameReady>::with_user_event().build()?;
+    app.spawn_render_worker(event_loop.create_proxy());
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+/// Headless smoke/performance check: render a few frames and report timings.
+/// Run with `cargo run --release -- --profile`.
+///
+/// Each reported frame gets the probes' treatment, not the single render
+/// this used to print: one warm render, then `RENDER_REPS` of them, taking
+/// min and median. On this box's 24-thread P+E machine the P/E-migration
+/// variance is 3–5× frame to frame (the same binary measured 1.7 ms and
+/// 6 ms on the 1e-12 frame in one session — the sa_resweep finding), and
+/// a single render hides that instead of showing it. The shape is
+/// per-frame min-of-N + median like `sa_debug`'s, *not* cross-frame
+/// interleaving — sa_resweep's interleave is for columns that are the
+/// same render six ways; profile()'s rows are different views, and each
+/// row's N renders run back-to-back on one view, which is the unit being
+/// measured. The spread (min/med) is the point: the noise stays visible.
+/// The direct-path column stays min-of-3 — it's the slow reference, and
+/// its variance moves the ratio second-order.
+fn profile() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    use crate::fxn::frac_for_scale;
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+    const RENDER_REPS: usize = 21;
+    let mut buf = vec![0u32; (W * H) as usize];
+
+    /// Warm render, then `RENDER_REPS` timed renders; `(min ms, median ms)`.
+    fn timed_renders(view: &View, buf: &mut [u32]) -> (f64, f64) {
+        shade::render(view, W, H, buf); // warm: page cache, LUT bake, cores placed
+        let mut times = Vec::with_capacity(RENDER_REPS);
+        for _ in 0..RENDER_REPS {
+            let t0 = Instant::now();
+            shade::render(view, W, H, buf);
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        (times[0], times[RENDER_REPS / 2])
+    }
+
+    fn report(label: &str, view: &View, buf: &[u32], min_ms: f64, med_ms: f64) {
+        let colors: HashSet<u32> = buf.iter().copied().collect();
+        println!(
+            "{label:<28} min {:>6.2} / med {:>6.2} ms   depth {:>4.1}   max_iter {:>4}   \
+             {} colors",
+            min_ms,
+            med_ms,
+            view.depth(),
+            view.max_iter(),
+            colors.len()
+        );
+    }
+
+    /// Re-render the same view through the direct fixed-point path (min
+    /// of 3 — the slow reference, variance matters less) and report the
+    /// speedup against the perturbed render's min and how many pixels
+    /// differ from it.
+    fn report_direct(view: &View, perturbed: &[u32], pert_min_ms: f64) {
+        let mut direct = vec![0u32; perturbed.len()];
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            shade::render_direct(view, W, H, &mut direct);
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let differing = perturbed.iter().zip(&direct).filter(|(a, b)| a != b).count();
+        println!(
+            "{:<28} {:>6.2} ms   {:.1}x faster · {} px differ",
+            "  (vs direct, min-of-3)",
+            best,
+            best / pert_min_ms,
+            differing
+        );
+        let mut orbit = ReferenceOrbitN::new();
+        orbit.build_into(
+            &view.center_re,
+            &view.center_im,
+            view.max_iter(),
+            frac_for_scale(view.scale),
+        );
+        if !orbit.perturbed() {
+            println!(
+                "  note: center orbit escaped at step {}; pixels living past it fall back to direct iteration",
+                orbit.wild_from
+            );
+        }
+    }
+
+    let mut view = View::default();
+    let (pert_ms, pert_med) = timed_renders(&view, &mut buf);
+    report("initial view", &view, &buf, pert_ms, pert_med);
+    {
+        let (esc, inter, fb) = shade::perturbation_stats();
+        println!(
+            "  outcomes: {} escaped · {} interior · {} fell back to direct",
+            esc, inter, fb
+        );
+    }
+    report_direct(&view, &buf, pert_ms);
+
+    // 40 wheel notches toward the "triple spiral" boundary point. The
+    // non-reported notches keep their plain render — the frame stays live
+    // on its way down, as before; the reported ones take the timed block.
+    for notch in 1..=40 {
+        view.zoom_at(1.0 / ZOOM_STEP, 353.0, 360.0, W, H);
+        if notch % 10 == 0 {
+            let (min_ms, med_ms) = timed_renders(&view, &mut buf);
+            report(&format!("after {notch} zoom notches"), &view, &buf, min_ms, med_ms);
+        } else {
+            shade::render(&view, W, H, &mut buf);
+        }
+    }
+
+    // Deep-zoom stress frames at the "triple spiral" target.
+    shade::perturbation_stats(); // discard counts accumulated above
+    for exp in [12i32, 18, 24] {
+        view = View::new(-1.749_438_805_518_34, 6e-16, 10f64.powi(-exp));
+        let (pert_ms, pert_med) = timed_renders(&view, &mut buf);
+        let (esc, inter, fb) = shade::perturbation_stats();
+        report(&format!("triple spiral, scale 1e-{exp}"), &view, &buf, pert_ms, pert_med);
+        println!(
+            "  outcomes: {} escaped · {} interior · {} fell back to direct",
+            esc, inter, fb
+        );
+        report_direct(&view, &buf, pert_ms);
+    }
+
+    // Deep interior frame: period-2 bulb, every pixel interior. The direct
+    // path burns the full budget per pixel; period detection ends each orbit
+    // within a few steps.
+    view = View::new(-1.0, 0.0, 1e-15);
+    shade::perturbation_stats();
+    let (pert_ms, pert_med) = timed_renders(&view, &mut buf);
+    let (esc, inter, fb) = shade::perturbation_stats();
+    report("period-2 bulb, scale 1e-15", &view, &buf, pert_ms, pert_med);
+    println!(
+        "  outcomes: {} escaped · {} interior · {} fell back to direct",
+        esc, inter, fb
+    );
+    report_direct(&view, &buf, pert_ms);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod sim_tests {
+    use super::*;
+    use crate::view::View;
+
+    fn chan_diff(a: u32, b: u32) -> u32 {
+        (a >> 16 & 0xFF)
+            .abs_diff(b >> 16 & 0xFF)
+            .max((a >> 8 & 0xFF).abs_diff(b >> 8 & 0xFF))
+            .max((a & 0xFF).abs_diff(b & 0xFF))
+    }
+
+    /// `render` on a smaller buffer is a centre *crop* of the plane at the
+    /// view's own step — not a downscale. That mapping is what made the old
+    /// reduced-res moving frames look magnified once the blit stretched them
+    /// back over the window; the fix routes reduced jobs through
+    /// `render_extents` with a correspondingly larger step instead.
+    #[test]
+    fn reduced_render_is_a_centre_crop() {
+        let (w, h) = (1280u32, 720u32);
+        let mut view = View::default();
+        for _ in 0..7 {
+            view.zoom_at(1.0 / ZOOM_STEP, 900.0, 200.0, w, h);
+        }
+        // The two renders must see one palette: the flag lock also
+        // serialises the tests that swap the global palette override.
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut full = vec![0u32; (w * h) as usize];
+        let mut half = vec![0u32; ((w / 2) * (h / 2)) as usize];
+        shade::render(&view, w, h, &mut full);
+        shade::render(&view, w / 2, h / 2, &mut half);
+        let mut crop = 0usize;
+        let n = ((w / 2) * (h / 2)) as usize;
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let p = half[(y * (w / 2) + x) as usize];
+                if chan_diff(p, full[((y + h / 4) * w + x + w / 4) as usize]) < 16 {
+                    crop += 1;
+                }
+            }
+        }
+        let frac = crop as f64 / n as f64;
+        assert!(
+            frac > 0.99,
+            "centre-crop mapping matched only {:.2}% of pixels",
+            frac * 100.0
+        );
+    }
+
+    /// Crop-fix regression: a d=2 moving frame must cover the view's full
+    /// extent, not a centre crop — each reduced pixel has to agree with the
+    /// full-res pixel on its sample point (2x, 2y). Under the old bug the
+    /// reduced frame showed the centre quarter magnified 2x, which would
+    /// match here only at a single pixel. (The blit then nearest-neighbour
+    /// upscales it; odd full-res pixels are legitimately absent from it.)
+    #[test]
+    fn moving_frame_covers_full_extent() {
+        let (w, h) = (1280u32, 720u32);
+        let mut view = View::default();
+        for _ in 0..7 {
+            view.zoom_at(1.0 / ZOOM_STEP, 900.0, 200.0, w, h);
+        }
+        let (rw, rh) = (w / 2, h / 2);
+        let step = view.scale * w as f64 / rw as f64;
+        // The two renders must see one palette (see the centre-crop test).
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut full = vec![0u32; (w * h) as usize];
+        let mut half = vec![0u32; (rw * rh) as usize];
+        shade::render(&view, w, h, &mut full);
+        shade::render_extents(&view, step, rw, rh, &mut half);
+        let mut near = 0usize;
+        let n = (rw * rh) as usize;
+        for y in 0..rh as usize {
+            for x in 0..rw as usize {
+                let p = half[y * rw as usize + x];
+                let q = full[(2 * y) * w as usize + 2 * x];
+                if chan_diff(p, q) <= 2 {
+                    near += 1;
+                }
+            }
+        }
+        let frac = near as f64 / n as f64;
+        assert!(
+            frac > 0.999,
+            "reduced frame matched the full-res sample grid on only {:.3}%",
+            frac * 100.0
+        );
+    }
+
+    /// Settle-dispatch and anchor-preserving-ease regression: mimic the app
+    /// loop (ease at 1/60 per frame, one job dispatched per frame while
+    /// animating plus one on the settling frame at full res) and check
+    /// (a) the complex point under the cursor stays pinned throughout the
+    /// glide, and (b) the last dispatched job is the full-res target view —
+    /// the screen ends on `render(target)`, not a stale reduced frame.
+    #[test]
+    fn settle_dispatches_full_res_target() {
+        let (w, h) = (1280u32, 720u32);
+        let (cx, cy) = (900.0f64, 200.0f64);
+        let mut target = View::default();
+        target.zoom_at(1.0 / ZOOM_STEP, cx, cy, w, h);
+        let anchor = target.point_at(cx, cy, w, h);
+        let mut view = View::default();
+        let mut animating = true;
+        let mut max_dev = 0.0f64;
+        let mut last: Option<(View, f64, u32, u32)> = None;
+        let mut frames = 0u32;
+        while animating {
+            frames += 1;
+            // --- App::step_animation ---
+            let k = 1.0 - (-ANIM_RATE / 60.0).exp();
+            let ratio = target.scale / view.scale;
+            let s0 = view.scale;
+            view.scale = s0 * ratio.powf(k);
+            let denom = target.scale - s0;
+            let f = if denom.abs() > 1e-12 * s0 {
+                (view.scale - s0) / denom
+            } else {
+                k
+            };
+            view.center_re = view.center_re.add(&target.center_re.sub(&view.center_re).mul_f64(f));
+            view.center_im = view.center_im.add(&target.center_im.sub(&view.center_im).mul_f64(f));
+            let dr = target.center_re.sub(&view.center_re).to_f64();
+            let di = target.center_im.sub(&view.center_im).to_f64();
+            let settled = ratio.ln().abs() < 2e-3 && dr * dr + di * di < (0.25 * view.scale).powi(2);
+            if settled {
+                view = target.clone();
+                animating = false;
+            }
+            // --- Screen position of the anchor under the current view ---
+            let sx = anchor.0.sub(&view.center_re).to_f64() / view.scale + w as f64 * 0.5;
+            let sy = h as f64 * 0.5 - anchor.1.sub(&view.center_im).to_f64() / view.scale;
+            max_dev = max_dev.max((sx - cx).hypot(sy - cy));
+            // --- RedrawRequested: dispatch while animating, and on settle ---
+            if animating || settled {
+                let (rw, rh) = if animating {
+                    (w.div_ceil(MOVE_DIV), h.div_ceil(MOVE_DIV))
+                } else {
+                    (w, h)
+                };
+                let step = view.scale * w as f64 / rw as f64;
+                last = Some((view.clone(), step, rw, rh));
+            }
+            assert!(frames < 500);
+        }
+        assert!(max_dev < 0.5, "anchor drifted {:.2}px from the cursor", max_dev);
+        let (view, step, rw, rh) = last.expect("no job was ever dispatched");
+        assert!((rw, rh) == (w, h), "settle frame dispatched at {}x{}", rw, rh);
+        assert_eq!(step, target.scale);
+        assert_eq!(view.scale, target.scale);
+        // The settle job's frame is exactly `render(target)`. Under the
+        // flag lock: this test renders without flipping any flag, but a
+        // concurrently running flag-flipping test (simd/shade) must not
+        // change the path *between* the two renders.
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = vec![0u32; (w * h) as usize];
+        let mut b = vec![0u32; (w * h) as usize];
+        shade::render_extents(&view, step, rw, rh, &mut a);
+        shade::render(&target, w, h, &mut b);
+        assert_eq!(a, b, "settle frame differs from render(target)");
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    /// Reference mapping: dst[y][x] = src[floor(y*sh/dh)][floor(x*sw/dw)].
+    fn blit_reference(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+        (0..dh)
+            .flat_map(|y| {
+                (0..dw).map(move |x| {
+                    src[((y * sh / dh) * sw + x * sw / dw) as usize]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blit_nearest_matches_reference() {
+        let (sw, sh) = (5u32, 3u32);
+        let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2654435761)).collect();
+        // Integer upscales (fast path), mixed fractional, downscale, and
+        // same-size (memcpy) — every combination of branches.
+        for (dw, dh) in [(10u32, 6u32), (20, 3), (5, 6), (7, 3), (3, 3), (5, 3), (1280, 720)] {
+            let mut dst = vec![0u32; (dw * dh) as usize];
+            blit_nearest(&src, &mut dst, sw, sh, dw, dh);
+            assert_eq!(dst, blit_reference(&src, sw, sh, dw, dh), "mismatch at {}x{}", dw, dh);
+        }
+    }
+
+    /// The hysteresis band keeps the divisor stable around the budget: a
+    /// timing that wobbles across it must not flip between full and half
+    /// resolution frame to frame.
+    #[test]
+    fn moving_div_has_hysteresis() {
+        let mut app = App::default();
+        assert_eq!(app.moving_div(), MOVE_DIV, "uninitialised divisor reads as MOVE_DIV");
+
+        // Fast machine: refine to full resolution.
+        app.render_ms_ema = Some(5.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 1);
+
+        // Borderline wobble around the 10 ms budget: stays on one divisor.
+        for e in [11.0, 9.5, 10.5, 9.8, 12.0] {
+            app.render_ms_ema = Some(e);
+            app.update_moving_div();
+            assert_eq!(app.moving_div(), 1, "divisor flipped at ema = {}", e);
+        }
+
+        // Clearly missing the budget: coarsen, and all the way to 1/4 when
+        // even 1/2 doesn't fit.
+        app.render_ms_ema = Some(15.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 2);
+        app.render_ms_ema = Some(100.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 4);
+
+        // Recovering: a small normalised time refines again (no stuck blur).
+        app.render_ms_ema = Some(9.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 2);
+        app.render_ms_ema = Some(6.0);
+        app.update_moving_div();
+        assert_eq!(app.moving_div(), 1);
+    }
+
+    /// The pool size the worker converges on: frames whose CPU work fits the
+    /// budget on fewer threads shrink the pool (with the 2× gate), heavy
+    /// frames grow it back toward the core count, and borderline sizes don't
+    /// churn the pool at all.
+    #[test]
+    fn adapt_pool_fits_budget_with_hysteresis() {
+        // 2 ms on 24 threads ≈ 48 ms of CPU work → 5 threads fit a 10 ms
+        // budget, and the shrink gate accepts it.
+        assert_eq!(adapt_pool(24, 24, 2.0, 10.0), 5);
+        // Running there: ~9.6 ms per frame at 5 threads stays put.
+        assert_eq!(adapt_pool(5, 24, 9.6, 10.0), 5);
+        // Tiny frames floor at 2 threads, never 0.
+        assert_eq!(adapt_pool(4, 24, 0.5, 10.0), 2);
+        // A heavy frame (≈200 ms of work) grows the pool.
+        assert_eq!(adapt_pool(5, 24, 40.0, 10.0), 20);
+        assert_eq!(adapt_pool(4, 24, 100.0, 10.0), 24, "capped at the core count");
+        // Within 2× of the current size: no churn.
+        assert_eq!(adapt_pool(7, 24, 5.0, 10.0), 7);
+        assert_eq!(adapt_pool(4, 24, 10.0, 10.0), 4);
+    }
+
+    /// The drag-blit gate: a pure whole-pixel pan of the presented frame
+    /// qualifies (with the `new(x, y) = old(x + dx, y − dy)` offset); a
+    /// zoom, a sub-pixel nudge, a size or step mismatch, or a shift of a
+    /// whole frame or more all fall back to a full render.
+    #[test]
+    fn blit_offset_gates_the_pan() {
+        // The presented frames are stamped with the palette generation;
+        // the flag lock keeps a concurrently running palette swap from
+        // orphaning them mid-test.
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        let (w, h) = (128u32, 72u32);
+        let step = app.view.scale;
+        let present = |app: &mut App| {
+            app.presented = Some(Presented {
+                view: app.view.clone(),
+                step,
+                width: w,
+                height: h,
+                palette_gen: palette::palette_gen(),
+                meta: shade::RenderMeta::default(),
+                buf: vec![0; (w * h) as usize],
+            });
+        };
+        assert_eq!(app.blit_offset(w, h, step), None, "no presented frame");
+        present(&mut app);
+        assert_eq!(app.blit_offset(w, h, step), Some((0, 0)), "identity pan");
+        // Pure pans: View::pan moves the centre by (dpx · scale, −dpy ·
+        // scale), so dx = dpx and dy = −dpy.
+        let mut panned = app.view.clone();
+        panned.pan(5.0, -3.0);
+        app.view = panned;
+        assert_eq!(app.blit_offset(w, h, step), Some((5, 3)));
+        // Sub-pixel nudge: not a whole number of pixels.
+        let mut nudged = app.view.clone();
+        nudged.pan(0.4, 0.0);
+        app.view = nudged;
+        assert_eq!(app.blit_offset(w, h, step), None);
+        // A whole frame or more: the strips would cover the frame.
+        let mut far = app.view.clone();
+        far.pan(w as f64, 0.0);
+        app.view = far;
+        assert_eq!(app.blit_offset(w, h, step), None);
+        // Step (or size) mismatch — a divisor flip or a resize.
+        app.view = app.target.clone();
+        assert_eq!(app.blit_offset(w, h, step * 2.0), None);
+        assert_eq!(app.blit_offset(w / 2, h / 2, step), None);
+        // A zoom changes the step with it — the job's own (new) step no
+        // longer matches the presented frame's.
+        app.view.zoom_at(0.5, 64.0, 36.0, w, h);
+        assert_eq!(app.blit_offset(w, h, app.view.scale), None);
+    }
+
+    /// Dispatch hands the presented frame's pixels to the job when the view
+    /// is a pure pan of it, and leaves them on screen otherwise; the job's
+    /// blit offset follows the `new(x, y) = old(x + dx, y − dy)` mapping.
+    #[test]
+    fn dispatch_claims_the_presented_frame_for_a_pan() {
+        // As `blit_offset_gates_the_pan`: the presented stamp and the
+        // dispatched job's generation must come from one world state.
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        let (job_tx, job_rx) = mpsc::channel();
+        app.tx = Some(job_tx);
+        app.size = PhysicalSize::new(128, 72);
+        let step = app.view.scale;
+        app.presented = Some(Presented {
+            view: app.view.clone(),
+            step,
+            width: 128,
+            height: 72,
+            palette_gen: palette::palette_gen(),
+            meta: shade::RenderMeta::default(),
+            buf: vec![7; (128 * 72) as usize],
+        });
+        let mut panned = app.view.clone();
+        panned.pan(4.0, 2.0);
+        app.view = panned;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("a job");
+        assert_eq!(job.blit, Some((4, -2)));
+        assert_eq!(job.prev, Some(vec![7; (128 * 72) as usize]));
+        assert_eq!(job.palette_gen, palette::palette_gen());
+        assert!(app.presented.is_none(), "the presented buffer rode the job");
+
+        // Not a pan: a fresh presented frame stays on screen when the job
+        // zooms (its step no longer matches).
+        app.presented = Some(Presented {
+            view: app.view.clone(),
+            step,
+            width: 128,
+            height: 72,
+            palette_gen: palette::palette_gen(),
+            meta: shade::RenderMeta::default(),
+            buf: vec![7; (128 * 72) as usize],
+        });
+        let mut zoomed = app.view.clone();
+        zoomed.zoom_at(0.5, 64.0, 36.0, 128, 72);
+        app.view = zoomed;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("a job");
+        assert_eq!(job.blit, None);
+        assert!(job.prev.is_none());
+        assert!(app.presented.is_some(), "the presented frame stayed put");
+    }
+
+    /// The palette generation gates the drag blit: after [`palette::randomize`],
+    /// the presented frame's pixels carry the previous gradient, so even an
+    /// identity pan — the view never moved, which is exactly the shape a
+    /// zero-offset blit loves — must re-render. Once the recolored job's
+    /// frame is presented, blitting resumes. The override is
+    /// process-global, so the flag lock serialises the swap against the
+    /// render tests that build palettes, and the reset happens before the
+    /// assertions so a panic doesn't leak it.
+    #[test]
+    fn a_recolored_palette_rejects_the_drag_blit() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        let (w, h) = (128u32, 72u32);
+        let step = app.view.scale;
+        let present = |app: &mut App, gen: u64| {
+            app.presented = Some(Presented {
+                view: app.view.clone(),
+                step,
+                width: w,
+                height: h,
+                palette_gen: gen,
+                meta: shade::RenderMeta::default(),
+                buf: vec![0; (w * h) as usize],
+            });
+        };
+        present(&mut app, palette::palette_gen());
+        let identity = app.blit_offset(w, h, step);
+        let gen = palette::randomize();
+        let stale = app.blit_offset(w, h, step);
+        present(&mut app, gen);
+        let fresh = app.blit_offset(w, h, step);
+        palette::reset_palette();
+        assert_eq!(identity, Some((0, 0)), "the presented frame blits before the swap");
+        assert_eq!(stale, None, "the swap orphaned the presented colors");
+        assert_eq!(fresh, Some((0, 0)), "the recolored frame blits again");
+    }
+
+    /// A cycling frame is never a drag blit: the view hasn't moved, so the
+    /// blit would be a zero-offset copy of the *previous phase's* colors —
+    /// the phase change is what the render is for. (The palette generation
+    /// can't catch this: cycling doesn't change the gradient, only where
+    /// in the ramp each frame reads.) FLAG_LOCK for the presented stamp's
+    /// generation, as in `blit_offset_gates_the_pan`.
+    #[test]
+    fn a_cycling_frame_is_never_a_blit() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        let (job_tx, job_rx) = mpsc::channel();
+        app.tx = Some(job_tx);
+        app.size = PhysicalSize::new(128, 72);
+        let step = app.view.scale;
+        app.presented = Some(Presented {
+            view: app.view.clone(),
+            step,
+            width: 128,
+            height: 72,
+            palette_gen: palette::palette_gen(),
+            meta: shade::RenderMeta::default(),
+            buf: vec![7; (128 * 72) as usize],
+        });
+        app.cycling = true;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("a job");
+        assert_eq!(job.blit, None, "cycling suppressed the identity blit");
+        assert!(job.prev.is_none());
+        assert!(app.presented.is_some(), "cycling leaves the presented frame alone");
+        // Toggle off: the frozen phase's final frame blits like any pan.
+        app.cycling = false;
+        app.dispatch_job();
+        let job = job_rx.recv().expect("a job");
+        assert_eq!(job.blit, Some((0, 0)));
+    }
+
+    /// The hand-off restores a view exactly at any depth: both centres come
+    /// back digit for digit on their own grid, and the scale bit for bit.
+    #[test]
+    fn handoff_round_trips_exactly_at_any_depth() {
+        let mut view = View::new(-0.7084906202417728, 0.30853658693241465, 1e-14);
+        for _ in 0..200 {
+            view.zoom_at(1.0 / 1.3, 900.0, 200.0, 1280, 720);
+        }
+        assert!(view.scale < 1e-30, "not deep enough to exercise the exact line");
+        let text = handoff_text(&view);
+        assert!(text.starts_with("zooman view: center=("));
+        let back = parse_handoff(&text).expect("the exact line parses");
+        assert_eq!(back.center_re, view.center_re);
+        assert_eq!(back.center_im, view.center_im);
+        assert_eq!(back.scale.to_bits(), view.scale.to_bits());
+        // Negative centres keep their sign; zero its non-sign.
+        let neg = View::new(-1.75, 0.0, 1e-9);
+        let back = parse_handoff(&handoff_text(&neg)).unwrap();
+        assert!(back.center_re.is_neg() && !back.center_im.is_neg());
+        assert_eq!(back.center_re, neg.center_re);
+    }
+
+    /// A hand-off from an older build (the f64 readout alone, as in the
+    /// file a previous session left) still restores — to about a pixel.
+    #[test]
+    fn handoff_reads_the_f64_only_form() {
+        let text = "zooman view: center=(-0.7084906202417728, 0.30853658693241465) scale=1.613335761796826e-14 zoom=2.479e+11 depth=11.4\n";
+        let view = parse_handoff(text).expect("the f64 line parses");
+        assert_eq!(view.scale, 1.613335761796826e-14);
+        assert!((view.center_re.to_f64() + 0.7084906202417728).abs() < 1e-17);
+        assert!((view.center_im.to_f64() - 0.30853658693241465).abs() < 1e-17);
+        // Not a hand-off, or a corrupt one: nothing restores.
+        assert!(parse_handoff("hello\n").is_none());
+        assert!(parse_handoff("zooman view: center=(a, b) scale=1\n").is_none());
+        assert!(parse_handoff("zooman-exact center_re=x center_im=y scale=1\n").is_none());
+        assert!(parse_handoff("zooman view: center=(0, 0) scale=0\n").is_none());
+        assert!(parse_handoff("zooman view: center=(0, 0) scale=-1\n").is_none());
+        assert!(parse_handoff("zooman view: center=(0, 0) scale=inf\n").is_none());
+        // Written by a build that still allowed zooming out further: the
+        // location survives, at the widest view there is now.
+        let wide = parse_handoff("zooman view: center=(0.25, 0.5) scale=8.0 zoom=5.0e-4 depth=-2.3\n").unwrap();
+        assert_eq!(wide.scale, crate::view::MAX_SCALE);
+        assert_eq!((wide.center_re.to_f64(), wide.center_im.to_f64()), (0.25, 0.5));
+    }
+
+    /// Zoom keys are wheel notches: `-` (and its shifted `_`) zooms out,
+    /// `=` (and `+`) zooms in, by the wheel's own factor; other keys are not
+    /// zoom keys.
+    #[test]
+    fn zoom_keys_are_wheel_notches() {
+        assert_eq!(key_zoom_factor("-"), Some(ZOOM_STEP));
+        assert_eq!(key_zoom_factor("_"), Some(ZOOM_STEP));
+        assert_eq!(key_zoom_factor("="), Some(1.0 / ZOOM_STEP));
+        assert_eq!(key_zoom_factor("+"), Some(1.0 / ZOOM_STEP));
+        for other in ["s", "S", "r", "a", "q", "0", "", "×"] {
+            assert_eq!(key_zoom_factor(other), None, "{other:?}");
+        }
+        // The numpad keys are the same notches, by physical key.
+        assert_eq!(is_numpad_zoom(&PhysicalKey::Code(KeyCode::NumpadAdd)), Some(1.0 / ZOOM_STEP));
+        assert_eq!(is_numpad_zoom(&PhysicalKey::Code(KeyCode::NumpadSubtract)), Some(ZOOM_STEP));
+        assert_eq!(is_numpad_zoom(&PhysicalKey::Code(KeyCode::KeyS)), None);
+    }
+
+    /// A zoom key keeps the window centre's point fixed (as the wheel keeps
+    /// the pointer's), and at a scale limit it does nothing at all — no
+    /// glide is started for a zoom the clamp refuses.
+    #[test]
+    fn key_zoom_is_anchored_at_the_window_centre() {
+        let (w, h) = (1280u32, 720u32);
+        let mut app = App { size: PhysicalSize::new(w, h), ..Default::default() };
+        let centre = app.target.point_at(640.0, 360.0, w, h);
+        for _ in 0..5 {
+            app.zoom_target_at(1.0 / ZOOM_STEP, 640.0, 360.0);
+        }
+        let after = app.target.point_at(640.0, 360.0, w, h);
+        let drift = centre.0.sub(&after.0).to_f64().hypot(centre.1.sub(&after.1).to_f64());
+        assert!(drift < 1e-15, "the window centre drifted {drift:e}");
+        assert!((app.target.scale - View::default().scale / ZOOM_STEP.powi(5)).abs() < 1e-18);
+        assert!(app.animating, "a zoom starts the glide");
+
+        // Pinned at the smallest scale: a further zoom-in changes nothing.
+        app.target.scale = crate::view::MIN_SCALE;
+        app.animating = false;
+        app.zoom_target_at(1.0 / ZOOM_STEP, 640.0, 360.0);
+        assert_eq!(app.target.scale, crate::view::MIN_SCALE);
+        assert!(!app.animating, "a refused zoom must not start a glide");
+
+        // At the baseline view (the app's starting scale, the widest there
+        // is): a zoom-out changes nothing and starts no glide.
+        app.target = View::default();
+        app.animating = false;
+        app.zoom_target_centre(ZOOM_STEP);
+        assert_eq!(app.target.scale, View::default().scale);
+        assert!(!app.animating, "zooming out past the baseline must not start a glide");
+    }
+
+    /// The screenshot covers at least the window's extent: a window wider
+    /// than the image's 1.6 aspect maps its width onto the image, a taller
+    /// one its height, and the window's own size is the exact fit.
+    #[test]
+    fn screenshot_step_covers_the_window() {
+        let s = 1e-14;
+        assert_eq!(screenshot_step(s, 3200, 2000), s);
+        // 1280x720 (1.78): wider than 1.6 — the width maps.
+        assert!((screenshot_step(s, 1280, 720) - s * 1280.0 / 3200.0).abs() < 1e-30);
+        // 1000x1000: taller than 1.6 — the height maps.
+        assert!((screenshot_step(s, 1000, 1000) - s * 1000.0 / 2000.0).abs() < 1e-30);
+    }
+
+    /// The screenshot's file name carries a UTC timestamp: known instants.
+    #[test]
+    fn utc_stamp_matches_known_instants() {
+        assert_eq!(utc_stamp(0), "19700101-000000");
+        assert_eq!(utc_stamp(1_000_000_000), "20010909-014640");
+        assert_eq!(utc_stamp(951_868_800), "20000301-000000"); // leap day 2000 just passed
+        assert_eq!(utc_stamp(1_709_164_800), "20240229-000000"); // a leap day itself
+        assert_eq!(utc_stamp(86_399), "19700101-235959");
+        assert_eq!(utc_stamp(86_400 * 366 + 1), "19710102-000001");
+    }
+
+    /// The screenshot is lossless end to end: the file decodes back to the
+    /// exact pixels the renderer produced, at the requested size, as 8-bit RGB.
+    #[test]
+    fn screenshot_png_is_lossless() {
+        let _lock = crate::shade::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = "/tmp/opencode";
+        std::fs::create_dir_all(dir).unwrap();
+        let path = PathBuf::from(format!("{dir}/zooman-test-{}.png", std::process::id()));
+        let view = View::new(-1.749_438_805_518_34, 6e-16, 1e-12);
+        let (w, h) = (73u32, 41u32);
+        let step = view.scale * 1280.0 / w as f64;
+        let pixels = render_screenshot(&view, step, w, h);
+        assert!(pixels.iter().any(|&p| p != pixels[0]), "a flat frame would not prove colour fidelity");
+        write_png(&path, &pixels, w, h).expect("write the test PNG");
+
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (w, h));
+        assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+        let mut rgb = vec![0u8; reader.output_buffer_size().expect("the output size of an 8-bit RGB frame")];
+        let info = reader.next_frame(&mut rgb).unwrap();
+        assert_eq!(info.buffer_size(), pixels.len() * 3);
+        for (i, &p) in pixels.iter().enumerate() {
+            assert_eq!(&rgb[3 * i..3 * i + 3], &[(p >> 16) as u8, (p >> 8) as u8, p as u8], "pixel {i}");
+        }
+        let bytes = std::fs::metadata(&path).unwrap().len() as usize;
+        std::fs::remove_file(&path).unwrap();
+        assert!(bytes < pixels.len() * 3, "the PNG did not compress ({bytes} bytes for {} raw)", pixels.len() * 3);
+    }
+
+    /// Drag-panning must carry the image 1:1 with the cursor: whatever
+    /// point was under the pointer ends up exactly `d` pixels further along
+    /// the drag, and the target follows in lockstep so the ease never
+    /// fights the drag.
+    #[test]
+    fn drag_pan_carries_image_with_cursor() {
+        let mut app = App::default();
+        let (w, h) = (1280u32, 720u32);
+        let anchor = app.view.point_at(640.0, 360.0, w, h);
+        let (dx, dy) = (50.0f64, -30.0f64); // right and up
+        app.drag_pan(dx, dy);
+        let sx = anchor.0.sub(&app.view.center_re).to_f64() / app.view.scale + w as f64 * 0.5;
+        let sy = h as f64 * 0.5 - anchor.1.sub(&app.view.center_im).to_f64() / app.view.scale;
+        assert!((sx - (640.0 + dx)).abs() < 1e-9, "image moved to ({sx}, {sy})");
+        assert!((sy - (360.0 + dy)).abs() < 1e-9, "image moved to ({sx}, {sy})");
+        // The target moves in lockstep, so a mid-drag zoom ease (which works
+        // on the view→target difference) is undisturbed, and the drag
+        // settles the moment the pointer stops.
+        assert_eq!(app.view.center_re, app.target.center_re);
+        assert_eq!(app.view.center_im, app.target.center_im);
+        assert!(app.animating, "drag should keep the render loop pumping");
+    }
+}
+
